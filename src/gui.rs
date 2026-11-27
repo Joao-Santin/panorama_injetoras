@@ -322,6 +322,9 @@ pub enum Recarga {
 #[derive(Debug)]
 pub enum Pedido {
     Colunas(&'static str, serde_json::Value),
+    /// Cria/altera (`definicao` = `Some`) ou exclui uma coluna personalizada, que é de todos
+    /// os usuários; depois grava `colunas`, a disposição de quem mexeu.
+    Personalizada { tabela: &'static str, id: u64, definicao: Option<serde_json::Value>, colunas: serde_json::Value },
     CriarSimulacao { cod_produto: i64, quantidade: f64 },
     ExcluirSimulacao(u64),
     /// `None` apaga o lançamento.
@@ -612,14 +615,34 @@ impl<C: Coluna> EditorFormula<C> {
     }
 }
 
-/// Aplica a ação no editor da tabela. Devolve `true` se a configuração de colunas mudou
-/// (criou, alterou ou excluiu uma coluna) e precisa ir para o servidor.
-fn tratar_formula<C: Coluna>(editor: &mut Option<EditorFormula<C>>, cfg: &mut ConfigColunas<C>, acao: AcaoFormula) -> bool {
+/// Coluna personalizada que o editor criou, alterou ou excluiu (o número dela).
+#[derive(Debug, Clone, Copy)]
+enum Personalizou {
+    Salvou(u64),
+    Excluiu(u64),
+}
+
+/// Gravação de uma coluna personalizada (de todos) e da disposição de colunas de quem mexeu.
+fn pedido_personalizada<C: Coluna>(cfg: &ConfigColunas<C>, feito: Personalizou) -> Pedido {
+    let (id, definicao) = match feito {
+        Personalizou::Salvou(id) => {
+            let p = cfg.personalizadas.iter().find(|p| p.id == id);
+            (id, p.map(|p| serde_json::to_value(p).expect("serializável")))
+        }
+        Personalizou::Excluiu(id) => (id, None),
+    };
+    let colunas = serde_json::to_value(cfg).expect("serializável");
+    Pedido::Personalizada { tabela: C::TABELA, id, definicao, colunas }
+}
+
+/// Aplica a ação no editor da tabela. Devolve a coluna criada, alterada ou excluída,
+/// que precisa ir para o servidor.
+fn tratar_formula<C: Coluna>(editor: &mut Option<EditorFormula<C>>, cfg: &mut ConfigColunas<C>, acao: AcaoFormula) -> Option<Personalizou> {
     if let AcaoFormula::Abrir(id) = acao {
         *editor = Some(EditorFormula::novo(cfg, id));
-        return false;
+        return None;
     }
-    let Some(e) = editor.as_mut() else { return false };
+    let e = editor.as_mut()?;
     let mexeu_na_formula = !matches!(acao, AcaoFormula::Excluir | AcaoFormula::Numero(_));
     if mexeu_na_formula {
         e.confirmar_exclusao = false;
@@ -654,24 +677,24 @@ fn tratar_formula<C: Coluna>(editor: &mut Option<EditorFormula<C>>, cfg: &mut Co
             let problema = cfg.problema_no_nome(&e.nome, e.id).or_else(|| formula::validar(&e.termos).err());
             if let Some(p) = problema {
                 e.erro = Some(p);
-                return false;
+                return None;
             }
-            cfg.salvar_personalizada(e.id, &e.nome, e.termos.clone(), e.formato);
+            let id = cfg.salvar_personalizada(e.id, &e.nome, e.termos.clone(), e.formato);
             *editor = None;
-            return true;
+            return Some(Personalizou::Salvou(id));
         }
         AcaoFormula::Excluir => {
-            let Some(id) = e.id else { return false };
+            let id = e.id?;
             if !e.confirmar_exclusao {
                 e.confirmar_exclusao = true;
-                return false;
+                return None;
             }
             cfg.excluir_personalizada(id);
             *editor = None;
-            return true;
+            return Some(Personalizou::Excluiu(id));
         }
     }
-    false
+    None
 }
 
 /// Cor inicial do seletor quando a coluna ainda usa a padrão: amarelo claro
@@ -932,6 +955,14 @@ fn gravar_no_servidor(srv: &Servidor, pedido: Pedido) -> anyhow::Result<Resposta
     match pedido {
         Pedido::Colunas(tabela, config) => {
             srv.enviar(Method::PUT, &format!("/api/panorama/colunas/{tabela}"), Some(&config))?;
+        }
+        Pedido::Personalizada { tabela, id, definicao, colunas } => {
+            let caminho = format!("/api/panorama/colunas/{tabela}/personalizadas/{id}");
+            match definicao {
+                Some(d) => srv.enviar(Method::PUT, &caminho, Some(&d))?,
+                None => srv.enviar(Method::DELETE, &caminho, nada)?,
+            };
+            srv.enviar(Method::PUT, &format!("/api/panorama/colunas/{tabela}"), Some(&colunas))?;
         }
         Pedido::CriarSimulacao { cod_produto, quantidade } => {
             let corpo = serde_json::json!({ "cod_produto": cod_produto, "quantidade": quantidade });
@@ -1433,11 +1464,16 @@ impl App {
             Message::Formula(tabela, acao) => {
                 // Criar ou excluir uma coluna muda as posições: o seletor de cores grava e fecha antes.
                 let antes = self.fechar_editor_cor(true);
-                let mudou = match tabela {
-                    Tabela::Necessidades => tratar_formula(&mut self.formula_nec, &mut self.config_nec, acao),
-                    Tabela::Produtos => tratar_formula(&mut self.formula_prod, &mut self.config_prod, acao),
+                let pedido = match tabela {
+                    Tabela::Necessidades => tratar_formula(&mut self.formula_nec, &mut self.config_nec, acao)
+                        .map(|f| pedido_personalizada(&self.config_nec, f)),
+                    Tabela::Produtos => tratar_formula(&mut self.formula_prod, &mut self.config_prod, acao)
+                        .map(|f| pedido_personalizada(&self.config_prod, f)),
                 };
-                return if mudou { Task::batch([antes, self.gravar_colunas(tabela)]) } else { antes };
+                return match pedido {
+                    Some(p) => Task::batch([antes, self.gravar(p)]),
+                    None => antes,
+                };
             }
             Message::CorAbrir(tabela, i) => {
                 let mesmo = self.editor_cor.as_ref().is_some_and(|e| e.tabela == tabela && e.i == i);

@@ -110,7 +110,7 @@ pub fn descrever(r: &Registro, produtos: Option<&HashMap<i64, Produto>>) -> Stri
             let ja = if d["iniciada"] == false { " (já estava em andamento)" } else { "" };
             format!("Pediu atualização do {fonte}{ja}")
         }
-        "colunas" => colunas::descrever_mudanca(d["tabela"].as_str().unwrap_or(""), &d["antes"], &d["depois"]),
+        "colunas" | "coluna_personalizada" => colunas::descrever_mudanca(d["tabela"].as_str().unwrap_or(""), &d["antes"], &d["depois"]),
         "conta_criada" if d["admin"] == true => "Criou a conta de administrador".to_string(),
         "conta_criada" => format!("Pediu uma conta: {}", d["usuario"].as_str().unwrap_or("?")),
         "entrou" => "Entrou no programa".to_string(),

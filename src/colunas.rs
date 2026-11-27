@@ -436,7 +436,8 @@ pub struct ConfigColunas<C> {
     /// Só as colunas com alguma cor escolhida.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cores: Vec<(C, CorColuna)>,
-    /// Colunas criadas pelo usuário; cada uma também está em `colunas` (ordem e visibilidade).
+    /// Colunas criadas pelos usuários, iguais para todos (vêm do servidor); cada uma também
+    /// está em `colunas`, onde cada usuário decide a posição e se aparece.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub personalizadas: Vec<ColunaPersonalizada<C>>,
 }
@@ -450,10 +451,24 @@ impl<C: Coluna> Default for ConfigColunas<C> {
 impl<C: Coluna> ConfigColunas<C> {
     /// A partir do que o servidor guardou (`null` se nunca foi configurada);
     /// se não houver ou for inválido, usa o padrão.
+    /// Quem nunca arrumou as colunas recebe só as personalizadas (de todos os usuários), sem `colunas`.
     pub fn do_servidor(salva: serde_json::Value) -> Self {
-        // Cores inválidas não fazem perder a ordem e a visibilidade.
-        let cfg: Self = serde_json::from_value(salva.clone())
-            .or_else(|_| serde_json::from_value(serde_json::json!({ "colunas": salva["colunas"] })))
+        use serde_json::json;
+        let colunas = match &salva["colunas"] {
+            serde_json::Value::Null => serde_json::to_value(C::PADRAO).unwrap_or_default(),
+            c => c.clone(),
+        };
+        // Cores inválidas não fazem perder a ordem, a visibilidade nem as personalizadas.
+        let ler = |campos: &[&str]| {
+            let mut v = json!({ "colunas": colunas });
+            for &c in campos.iter().filter(|c| !salva[**c].is_null()) {
+                v[c] = salva[c].clone();
+            }
+            serde_json::from_value::<Self>(v)
+        };
+        let cfg = ler(&["cores", "personalizadas"])
+            .or_else(|_| ler(&["personalizadas"]))
+            .or_else(|_| ler(&[]))
             .unwrap_or_default();
         cfg.normalizada()
     }
@@ -556,16 +571,11 @@ impl<C: Coluna> ConfigColunas<C> {
         self.cores.retain(|(x, _)| *x != c);
     }
 
-    /// Usa as definições de `atual` nas colunas personalizadas (as de `atual` valem sobre as
-    /// desta) e traz, ocultas, as que esta não tem. Assim um perfil antigo não desfaz uma
-    /// fórmula alterada nem some com as colunas criadas depois dele.
+    /// Usa as colunas personalizadas de `atual` (as de todos os usuários, como estão agora):
+    /// as criadas depois desta configuração entram ocultas e as excluídas saem. Assim um
+    /// perfil antigo não desfaz uma fórmula alterada nem traz de volta uma coluna excluída.
     pub fn com_personalizadas_de(mut self, atual: &Self) -> Self {
-        for p in &atual.personalizadas {
-            match self.personalizadas.iter_mut().find(|x| x.id == p.id) {
-                Some(x) => *x = p.clone(),
-                None => self.personalizadas.push(p.clone()),
-            }
-        }
+        self.personalizadas = atual.personalizadas.clone();
         self.normalizada()
     }
 
@@ -797,7 +807,7 @@ mod testes {
         atual.salvar_personalizada(Some(id), "Necessidade", vec![Termo::Coluna(ColunaProd::Estoque)], Formato::Moeda);
         let nova = atual.salvar_personalizada(None, "Nova", estoque_menos_vendas(), Formato::Quantidade);
 
-        let c = perfil.com_personalizadas_de(&atual);
+        let c = perfil.clone().com_personalizadas_de(&atual);
         assert_eq!(c.personalizada(ColunaProd::Personalizada(id)).unwrap().formato, Formato::Moeda);
         assert_eq!(c.colunas.last(), Some(&(ColunaProd::Personalizada(nova), false)));
         // "Restaurar padrão" também não apaga as personalizadas.
@@ -805,6 +815,25 @@ mod testes {
         p.aplicar(AcaoColuna::Padrao);
         assert_eq!(p.personalizadas.len(), 2);
         assert!(p.tem(ColunaProd::Personalizada(nova)));
+        // Excluída por alguém depois do perfil: some também do perfil.
+        atual.excluir_personalizada(id);
+        let c = perfil.com_personalizadas_de(&atual);
+        assert!(!c.tem(ColunaProd::Personalizada(id)) && c.personalizada(ColunaProd::Personalizada(id)).is_none());
+    }
+
+    #[test]
+    fn personalizadas_de_outro_usuario_chegam_ocultas() {
+        let def = serde_json::json!([{"id": 5, "nome": "Necessidade", "formula": [{"Coluna": "Estoque"}], "formato": "Quantidade"}]);
+        // Quem nunca arrumou as colunas: padrão + a personalizada, oculta.
+        let c = ConfigColunas::<ColunaProd>::do_servidor(serde_json::json!({ "personalizadas": def }));
+        assert_eq!(c.colunas.len(), ColunaProd::PADRAO.len() + 1);
+        assert_eq!(c.colunas.last(), Some(&(ColunaProd::Personalizada(5), false)));
+        assert_eq!(c.rotulo(ColunaProd::Personalizada(5)), "Necessidade");
+        // Quem já arrumou: a disposição fica e a nova entra no fim, oculta; cor inválida não a perde.
+        let salvo = serde_json::json!({"colunas": [["Estoque", true]], "cores": "x", "personalizadas": def});
+        let c = ConfigColunas::<ColunaProd>::do_servidor(salvo);
+        assert_eq!(c.colunas[0], (ColunaProd::Estoque, true));
+        assert!(c.tem(ColunaProd::Personalizada(5)) && c.visiveis().all(|x| x != ColunaProd::Personalizada(5)));
     }
 
     #[test]
