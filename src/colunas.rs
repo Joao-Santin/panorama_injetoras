@@ -4,17 +4,45 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::formula::{self, Formato, Termo};
+
 /// Uma coluna de uma tabela configurável.
-pub trait Coluna: Copy + PartialEq + Serialize + DeserializeOwned + 'static {
+pub trait Coluna: Copy + PartialEq + std::fmt::Debug + Serialize + DeserializeOwned + 'static {
     /// Ordem padrão, com a visibilidade padrão de cada coluna.
     const PADRAO: &'static [(Self, bool)];
     /// Nome da tabela no servidor (`/api/panorama/colunas/{TABELA}`).
     const TABELA: &'static str;
 
+    /// Nome da coluna. O das personalizadas está na configuração: use `ConfigColunas::rotulo`.
     fn rotulo(self) -> &'static str;
 
     /// Coluna que não pode ser ocultada.
     fn obrigatoria(self) -> bool;
+
+    /// Coluna com número, que pode entrar na fórmula de uma coluna personalizada.
+    fn numerica(self) -> bool;
+
+    /// A coluna personalizada de número `id`.
+    fn personalizada(id: u64) -> Self;
+
+    /// Número da coluna personalizada (`None` = coluna do programa).
+    fn id_personalizada(self) -> Option<u64>;
+
+    /// Colunas do programa que podem entrar numa fórmula, na ordem padrão.
+    fn numericas() -> Vec<Self> {
+        Self::PADRAO.iter().map(|(c, _)| *c).filter(|c| c.numerica()).collect()
+    }
+}
+
+/// Coluna criada pelo usuário: um nome e uma conta entre colunas numéricas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound = "C: Coluna")]
+pub struct ColunaPersonalizada<C> {
+    pub id: u64,
+    pub nome: String,
+    pub formula: Vec<Termo<C>>,
+    #[serde(default)]
+    pub formato: Formato,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +71,8 @@ pub enum ColunaNec {
     SaldoAposOpsESimulacao,
     ConsumoParcial,
     EstoqueFisicoReal,
+    /// Coluna criada pelo usuário (ver `ConfigColunas::personalizadas`).
+    Personalizada(u64),
 }
 
 impl Coluna for ColunaNec {
@@ -100,12 +130,54 @@ impl Coluna for ColunaNec {
             Self::SaldoAposOpsESimulacao => "Saldo após OPs e Simulação",
             Self::ConsumoParcial => "Consumo Parcial",
             Self::EstoqueFisicoReal => "Estoque Físico Real",
+            Self::Personalizada(_) => "Coluna personalizada",
         }
     }
 
     /// A coluna Material é a que abre o detalhe do material.
     fn obrigatoria(self) -> bool {
         self == Self::Material
+    }
+
+    fn numerica(self) -> bool {
+        match self {
+            Self::Necessidade
+            | Self::Estoque
+            | Self::EstoqueMinimo
+            | Self::Saldo
+            | Self::Falta
+            | Self::ComprarComMinimo
+            | Self::CustoUnit
+            | Self::CustoNecessidade
+            | Self::CustoFalta
+            | Self::NumOps
+            | Self::NumProdutos
+            | Self::NecessidadeSimulacao
+            | Self::SaldoAposSimulacao
+            | Self::SaldoAposOpsESimulacao
+            | Self::ConsumoParcial
+            | Self::EstoqueFisicoReal => true,
+            Self::Material
+            | Self::Codigo
+            | Self::CodigoProprio
+            | Self::Categoria
+            | Self::Unidade
+            | Self::ControlaEstoque
+            | Self::ListaOps
+            | Self::Tags
+            | Self::Personalizada(_) => false,
+        }
+    }
+
+    fn personalizada(id: u64) -> Self {
+        Self::Personalizada(id)
+    }
+
+    fn id_personalizada(self) -> Option<u64> {
+        match self {
+            Self::Personalizada(id) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -123,8 +195,16 @@ pub enum ColunaProd {
     PrecoCusto,
     PrecoVenda,
     Tags,
+    /// Soma das quantidades do produto nas OPs em aberto.
+    ProgProd,
     ProduzidoParcial,
+    /// ProgProd − Produzido Parcial.
+    AProduzir,
+    /// Soma das quantidades nos pedidos de venda em orçamento.
+    Vendas,
     EstoqueReal,
+    /// Coluna criada pelo usuário (ver `ConfigColunas::personalizadas`).
+    Personalizada(u64),
 }
 
 impl Coluna for ColunaProd {
@@ -136,8 +216,11 @@ impl Coluna for ColunaProd {
         (Self::Composicao, true),
         (Self::Unidade, true),
         (Self::Estoque, true),
+        (Self::ProgProd, true),
         (Self::ProduzidoParcial, true),
+        (Self::AProduzir, true),
         (Self::EstoqueReal, true),
+        (Self::Vendas, true),
         (Self::EstoqueMinimo, true),
         (Self::PesoLiquido, true),
         (Self::PrecoCusto, true),
@@ -160,14 +243,52 @@ impl Coluna for ColunaProd {
             Self::PrecoCusto => "Preço custo",
             Self::PrecoVenda => "Preço venda",
             Self::Tags => "Tags",
+            Self::ProgProd => "ProgProd",
             Self::ProduzidoParcial => "Produzido Parcial",
+            Self::AProduzir => "À produzir",
             Self::EstoqueReal => "Estoque real",
+            Self::Vendas => "Vendas",
+            Self::Personalizada(_) => "Coluna personalizada",
         }
     }
 
     /// A coluna Descrição é a que abre a composição do produto.
     fn obrigatoria(self) -> bool {
         self == Self::Descricao
+    }
+
+    fn numerica(self) -> bool {
+        match self {
+            Self::Estoque
+            | Self::EstoqueMinimo
+            | Self::PesoLiquido
+            | Self::PrecoCusto
+            | Self::PrecoVenda
+            | Self::ProgProd
+            | Self::ProduzidoParcial
+            | Self::AProduzir
+            | Self::Vendas
+            | Self::EstoqueReal => true,
+            Self::Codigo
+            | Self::CodigoProprio
+            | Self::Descricao
+            | Self::Categoria
+            | Self::Composicao
+            | Self::Unidade
+            | Self::Tags
+            | Self::Personalizada(_) => false,
+        }
+    }
+
+    fn personalizada(id: u64) -> Self {
+        Self::Personalizada(id)
+    }
+
+    fn id_personalizada(self) -> Option<u64> {
+        match self {
+            Self::Personalizada(id) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -190,12 +311,26 @@ fn descrever<C: Coluna>(nome: &str, antes: &serde_json::Value, depois: &serde_js
     };
     let (a, d) = (ler(antes), ler(depois));
     let visivel = |cfg: &ConfigColunas<C>, c: C| cfg.colunas.iter().any(|(x, v)| *x == c && *v);
-    let nomes = |lista: Vec<C>| lista.into_iter().map(Coluna::rotulo).collect::<Vec<_>>().join(", ");
+    // Uma personalizada excluída só tem nome na configuração de antes.
+    let nome_de = |c: C| if d.tem(c) { d.rotulo(c).to_string() } else { a.rotulo(c).to_string() };
+    let nomes = |lista: Vec<C>| lista.into_iter().map(nome_de).collect::<Vec<_>>().join(", ");
+    let nas_duas = |c: &C| a.tem(*c) && d.tem(*c);
 
-    let mostrou: Vec<C> = d.visiveis().filter(|&c| !visivel(&a, c)).collect();
-    let ocultou: Vec<C> = a.visiveis().filter(|&c| !visivel(&d, c)).collect();
-    let ordem = |cfg: &ConfigColunas<C>| cfg.colunas.iter().map(|(c, _)| *c).collect::<Vec<_>>();
     let mut partes = Vec::new();
+    for p in &d.personalizadas {
+        match a.personalizadas.iter().find(|x| x.id == p.id) {
+            None => partes.push(format!("criou a coluna {} = {}", p.nome, formula::texto(&p.formula))),
+            Some(x) if x.nome != p.nome => partes.push(format!("renomeou a coluna {} para {}", x.nome, p.nome)),
+            Some(x) if x != p => partes.push(format!("mudou a fórmula da coluna {} para {}", p.nome, formula::texto(&p.formula))),
+            Some(_) => {}
+        }
+    }
+    for x in a.personalizadas.iter().filter(|x| !d.personalizadas.iter().any(|p| p.id == x.id)) {
+        partes.push(format!("excluiu a coluna {}", x.nome));
+    }
+    let mostrou: Vec<C> = d.visiveis().filter(nas_duas).filter(|&c| !visivel(&a, c)).collect();
+    let ocultou: Vec<C> = a.visiveis().filter(nas_duas).filter(|&c| !visivel(&d, c)).collect();
+    let ordem = |cfg: &ConfigColunas<C>| cfg.colunas.iter().map(|(c, _)| *c).filter(nas_duas).collect::<Vec<_>>();
     if !mostrou.is_empty() {
         partes.push(format!("mostrou {}", nomes(mostrou)));
     }
@@ -301,11 +436,14 @@ pub struct ConfigColunas<C> {
     /// Só as colunas com alguma cor escolhida.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cores: Vec<(C, CorColuna)>,
+    /// Colunas criadas pelo usuário; cada uma também está em `colunas` (ordem e visibilidade).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub personalizadas: Vec<ColunaPersonalizada<C>>,
 }
 
 impl<C: Coluna> Default for ConfigColunas<C> {
     fn default() -> Self {
-        Self { colunas: C::PADRAO.to_vec(), cores: Vec::new() }
+        Self { colunas: C::PADRAO.to_vec(), cores: Vec::new(), personalizadas: Vec::new() }
     }
 }
 
@@ -322,10 +460,17 @@ impl<C: Coluna> ConfigColunas<C> {
 
     /// Tira repetições, garante as colunas obrigatórias e acrescenta as colunas que não
     /// existiam quando a configuração foi salva: no fim, com a visibilidade padrão delas.
+    /// Personalizadas sem definição saem; definições fora da lista entram no fim, ocultas.
     fn normalizada(mut self) -> Self {
+        let mut ids = Vec::new();
+        self.personalizadas.retain(|p| {
+            let nova = !ids.contains(&p.id);
+            ids.push(p.id);
+            nova
+        });
         let mut vistas = Vec::new();
         self.colunas.retain(|(c, _)| {
-            let nova = !vistas.contains(c);
+            let nova = !vistas.contains(c) && c.id_personalizada().is_none_or(|id| ids.contains(&id));
             vistas.push(*c);
             nova
         });
@@ -334,6 +479,14 @@ impl<C: Coluna> ConfigColunas<C> {
                 self.colunas.push((c, visivel));
             }
         }
+        for &id in &ids {
+            let c = C::personalizada(id);
+            if !vistas.contains(&c) {
+                self.colunas.push((c, false));
+            }
+        }
+        let colunas = &self.colunas;
+        self.cores.retain(|(c, _)| colunas.iter().any(|(x, _)| x == c));
         for (c, v) in self.colunas.iter_mut() {
             if c.obrigatoria() {
                 *v = true;
@@ -346,6 +499,74 @@ impl<C: Coluna> ConfigColunas<C> {
             fica
         });
         self
+    }
+
+    /// A coluna está na lista (visível ou não).
+    pub fn tem(&self, c: C) -> bool {
+        self.colunas.iter().any(|(x, _)| *x == c)
+    }
+
+    /// Nome da coluna, inclusive das personalizadas.
+    pub fn rotulo(&self, c: C) -> &str {
+        match self.personalizada(c) {
+            Some(p) => &p.nome,
+            None => c.rotulo(),
+        }
+    }
+
+    /// Definição da coluna personalizada (`None` para as colunas do programa).
+    pub fn personalizada(&self, c: C) -> Option<&ColunaPersonalizada<C>> {
+        let id = c.id_personalizada()?;
+        self.personalizadas.iter().find(|p| p.id == id)
+    }
+
+    /// Por que o nome não serve para uma coluna personalizada (`ignorar` = a que está sendo editada).
+    pub fn problema_no_nome(&self, nome: &str, ignorar: Option<u64>) -> Option<String> {
+        let nome = nome.trim();
+        if nome.is_empty() {
+            return Some("Dê um nome para a coluna.".into());
+        }
+        let igual = |outro: &str| outro.trim().to_lowercase() == nome.to_lowercase();
+        let do_programa = C::PADRAO.iter().any(|(c, _)| igual(c.rotulo()));
+        let outra = self.personalizadas.iter().any(|p| Some(p.id) != ignorar && igual(&p.nome));
+        (do_programa || outra).then(|| format!("Já existe uma coluna chamada \"{nome}\"."))
+    }
+
+    /// Cria (`id` = `None`) ou altera uma coluna personalizada e devolve o número dela.
+    /// A criada entra visível, logo depois da última coluna visível.
+    pub fn salvar_personalizada(&mut self, id: Option<u64>, nome: &str, formula: Vec<Termo<C>>, formato: Formato) -> u64 {
+        let nome = nome.trim().to_string();
+        if let Some(p) = id.and_then(|id| self.personalizadas.iter_mut().find(|p| p.id == id)) {
+            *p = ColunaPersonalizada { id: p.id, nome, formula, formato };
+            return p.id;
+        }
+        // Número que nunca se repete, nem com uma coluna já excluída que ficou num perfil.
+        let agora = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let id = self.personalizadas.iter().map(|p| p.id + 1).max().unwrap_or(0).max(agora);
+        self.personalizadas.push(ColunaPersonalizada { id, nome, formula, formato });
+        let depois = self.colunas.iter().rposition(|(_, v)| *v).map_or(0, |i| i + 1);
+        self.colunas.insert(depois, (C::personalizada(id), true));
+        id
+    }
+
+    pub fn excluir_personalizada(&mut self, id: u64) {
+        self.personalizadas.retain(|p| p.id != id);
+        let c = C::personalizada(id);
+        self.colunas.retain(|(x, _)| *x != c);
+        self.cores.retain(|(x, _)| *x != c);
+    }
+
+    /// Usa as definições de `atual` nas colunas personalizadas (as de `atual` valem sobre as
+    /// desta) e traz, ocultas, as que esta não tem. Assim um perfil antigo não desfaz uma
+    /// fórmula alterada nem some com as colunas criadas depois dele.
+    pub fn com_personalizadas_de(mut self, atual: &Self) -> Self {
+        for p in &atual.personalizadas {
+            match self.personalizadas.iter_mut().find(|x| x.id == p.id) {
+                Some(x) => *x = p.clone(),
+                None => self.personalizadas.push(p.clone()),
+            }
+        }
+        self.normalizada()
     }
 
     /// Cores da coluna (padrão se nenhuma foi escolhida).
@@ -382,7 +603,15 @@ impl<C: Coluna> ConfigColunas<C> {
                 }
             }
             // Volta a ordem e a visibilidade; as cores ficam (cada uma tem o seu "Padrão").
-            AcaoColuna::Padrao => *self = Self { cores: std::mem::take(&mut self.cores), ..Self::default() },
+            // As personalizadas também ficam, ocultas.
+            AcaoColuna::Padrao => {
+                *self = Self {
+                    cores: std::mem::take(&mut self.cores),
+                    personalizadas: std::mem::take(&mut self.personalizadas),
+                    ..Self::default()
+                }
+                .normalizada()
+            }
         }
     }
 
@@ -440,7 +669,7 @@ mod testes {
 
     #[test]
     fn colunas_novas_entram_no_fim_com_a_visibilidade_padrao() {
-        let salvo = ConfigColunas { colunas: vec![(ColunaNec::Tags, true), (ColunaNec::Material, true), (ColunaNec::Saldo, false)], cores: Vec::new() };
+        let salvo = ConfigColunas { colunas: vec![(ColunaNec::Tags, true), (ColunaNec::Material, true), (ColunaNec::Saldo, false)], cores: Vec::new(), personalizadas: Vec::new() };
         let c = salvo.normalizada();
 
         // A escolha salva é mantida.
@@ -502,5 +731,100 @@ mod testes {
         assert_eq!(ConfigColunas::<ColunaProd>::do_servidor(serde_json::Value::Null), ConfigColunas::default());
         let invalida = serde_json::json!({"colunas": [["NaoExiste", true]]});
         assert_eq!(ConfigColunas::<ColunaProd>::do_servidor(invalida), ConfigColunas::default());
+    }
+
+    fn estoque_menos_vendas() -> Vec<Termo<ColunaProd>> {
+        use crate::formula::Operador;
+        vec![Termo::Coluna(ColunaProd::Estoque), Termo::Operador(Operador::Subtracao), Termo::Coluna(ColunaProd::Vendas)]
+    }
+
+    #[test]
+    fn criar_alterar_e_excluir_coluna_personalizada() {
+        let mut c = ConfigColunas::<ColunaProd>::default();
+        let id = c.salvar_personalizada(None, "  Necessidade ", estoque_menos_vendas(), Formato::Quantidade);
+        let col = ColunaProd::Personalizada(id);
+        assert_eq!(c.rotulo(col), "Necessidade");
+        // Entra visível, logo depois da última visível (todas são, então no fim).
+        assert_eq!(c.colunas.last(), Some(&(col, true)));
+
+        // Vai e volta do servidor igual.
+        let salvo = serde_json::to_value(&c).unwrap();
+        assert_eq!(salvo["personalizadas"][0]["nome"], "Necessidade");
+        assert_eq!(ConfigColunas::<ColunaProd>::do_servidor(salvo), c);
+
+        assert_eq!(c.salvar_personalizada(Some(id), "Disponível", estoque_menos_vendas(), Formato::Decimal), id);
+        assert_eq!(c.rotulo(col), "Disponível");
+        assert_eq!(c.personalizadas.len(), 1);
+
+        let i = c.colunas.iter().position(|(x, _)| *x == col).unwrap();
+        c.aplicar(AcaoColuna::Cor(i, Alvo::Fundo, Some(Rgb(1, 2, 3))));
+        c.excluir_personalizada(id);
+        assert!(!c.tem(col));
+        assert!(c.cores.is_empty() && c.personalizadas.is_empty());
+        assert_eq!(c, ConfigColunas::default());
+    }
+
+    #[test]
+    fn nome_da_coluna_personalizada() {
+        let mut c = ConfigColunas::<ColunaProd>::default();
+        let id = c.salvar_personalizada(None, "Necessidade", estoque_menos_vendas(), Formato::Quantidade);
+        assert!(c.problema_no_nome("  ", None).is_some());
+        assert!(c.problema_no_nome("estoque", None).is_some(), "nome de coluna do programa");
+        assert!(c.problema_no_nome("NECESSIDADE", None).is_some(), "outra personalizada");
+        assert_eq!(c.problema_no_nome("Necessidade", Some(id)), None, "a própria, sendo editada");
+        assert_eq!(c.problema_no_nome("Sobra", None), None);
+    }
+
+    #[test]
+    fn personalizada_sem_definicao_sai_e_definicao_sem_lugar_entra_oculta() {
+        let salvo = serde_json::json!({
+            "colunas": [["Descricao", true], [{"Personalizada": 7}, true], [{"Personalizada": 8}, true]],
+            "personalizadas": [{"id": 8, "nome": "Oito", "formula": [{"Coluna": "Estoque"}]},
+                               {"id": 9, "nome": "Nove", "formula": [{"Coluna": "Vendas"}]}],
+        });
+        let c = ConfigColunas::<ColunaProd>::do_servidor(salvo);
+        assert!(!c.tem(ColunaProd::Personalizada(7)));
+        assert_eq!(c.colunas[1], (ColunaProd::Personalizada(8), true));
+        assert_eq!(c.colunas.last(), Some(&(ColunaProd::Personalizada(9), false)));
+        assert_eq!(c.personalizadas[0].formato, Formato::Quantidade, "formato padrão");
+    }
+
+    #[test]
+    fn perfil_antigo_usa_as_formulas_atuais() {
+        let mut atual = ConfigColunas::<ColunaProd>::default();
+        let id = atual.salvar_personalizada(None, "Necessidade", estoque_menos_vendas(), Formato::Quantidade);
+        let perfil = atual.clone();
+        atual.salvar_personalizada(Some(id), "Necessidade", vec![Termo::Coluna(ColunaProd::Estoque)], Formato::Moeda);
+        let nova = atual.salvar_personalizada(None, "Nova", estoque_menos_vendas(), Formato::Quantidade);
+
+        let c = perfil.com_personalizadas_de(&atual);
+        assert_eq!(c.personalizada(ColunaProd::Personalizada(id)).unwrap().formato, Formato::Moeda);
+        assert_eq!(c.colunas.last(), Some(&(ColunaProd::Personalizada(nova), false)));
+        // "Restaurar padrão" também não apaga as personalizadas.
+        let mut p = c.clone();
+        p.aplicar(AcaoColuna::Padrao);
+        assert_eq!(p.personalizadas.len(), 2);
+        assert!(p.tem(ColunaProd::Personalizada(nova)));
+    }
+
+    #[test]
+    fn descreve_colunas_personalizadas() {
+        let antes = ConfigColunas::<ColunaProd>::default();
+        let mut depois = antes.clone();
+        let id = depois.salvar_personalizada(None, "Necessidade", estoque_menos_vendas(), Formato::Quantidade);
+        let v = |c: &ConfigColunas<ColunaProd>| serde_json::to_value(c).unwrap();
+        assert_eq!(descrever_mudanca("produtos", &v(&antes), &v(&depois)), "Colunas de Produtos: criou a coluna Necessidade = Estoque − Vendas");
+        let mut renomeada = depois.clone();
+        renomeada.salvar_personalizada(Some(id), "Sobra", estoque_menos_vendas(), Formato::Quantidade);
+        assert_eq!(descrever_mudanca("produtos", &v(&depois), &v(&renomeada)), "Colunas de Produtos: renomeou a coluna Necessidade para Sobra");
+        assert_eq!(descrever_mudanca("produtos", &v(&depois), &v(&antes)), "Colunas de Produtos: excluiu a coluna Necessidade");
+    }
+
+    #[test]
+    fn so_colunas_com_numero_entram_na_formula() {
+        assert!(ColunaProd::numericas().contains(&ColunaProd::Vendas));
+        assert!(!ColunaProd::numericas().contains(&ColunaProd::Descricao));
+        assert!(ColunaNec::numericas().contains(&ColunaNec::Saldo));
+        assert!(!ColunaNec::numericas().iter().any(|c| c.id_personalizada().is_some()));
     }
 }

@@ -235,11 +235,117 @@ impl Op {
     }
 }
 
+/// Um produto num pedido de venda em orçamento (as linhas do mesmo produto no
+/// mesmo pedido já vêm somadas).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemVenda {
+    /// Número do pedido de venda (PV) no eGestor.
+    pub pv: i64,
+    pub cliente: String,
+    pub vendedor: String,
+    pub dt_venda: String,
+    pub dt_entrega: String,
+    pub quant: f64,
+}
+
+/// Quantidade programada a produzir de cada produto: soma das linhas das `ops`
+/// (as OPs em aberto). Um produto em várias OPs, ou em várias linhas da mesma, soma tudo.
+pub fn programado_por_produto(ops: &[Op]) -> HashMap<i64, f64> {
+    let mut total = HashMap::new();
+    for item in ops.iter().flat_map(|o| &o.itens) {
+        *total.entry(item.cod_produto).or_insert(0.0) += item.quant;
+    }
+    total
+}
+
+/// Pedidos de venda em orçamento, por produto. Cada lista vem pelo nº do PV.
+/// Só os itens do tipo produto (serviços ficam de fora). Pedidos com a tag
+/// "arquivado" (sem diferenciar maiúsculas) viraram só arquivo e são ignorados.
+/// O servidor já não grava esses; aqui vale para os que ele guardou antes.
+pub fn vendas_por_produto(vendas: &[Value]) -> HashMap<i64, Vec<ItemVenda>> {
+    let mut mapa: HashMap<i64, Vec<ItemVenda>> = HashMap::new();
+    for v in vendas.iter().filter(|v| !tags(&v["tags"]).iter().any(|t| t.eq_ignore_ascii_case("arquivado"))) {
+        let Some(pv) = inteiro(&v["codigo"]) else { continue };
+        for p in v["produtos"].as_array().into_iter().flatten() {
+            if !matches!(p["tipo"].as_str(), None | Some("produto")) {
+                continue;
+            }
+            let Some(cod) = inteiro(&p["codProduto"]) else { continue };
+            let quant = num(&p["quant"]);
+            let lista = mapa.entry(cod).or_default();
+            match lista.iter_mut().find(|i| i.pv == pv) {
+                Some(i) => i.quant += quant,
+                None => lista.push(ItemVenda {
+                    pv,
+                    cliente: texto(&v["nomeContato"]),
+                    vendedor: texto(&v["nomeVendedor"]),
+                    dt_venda: texto(&v["dtVenda"]),
+                    dt_entrega: texto(&v["dtEntrega"]),
+                    quant,
+                }),
+            }
+        }
+    }
+    for lista in mapa.values_mut() {
+        lista.retain(|i| i.quant != 0.0);
+        lista.sort_by_key(|i| i.pv);
+    }
+    mapa.retain(|_, l| !l.is_empty());
+    mapa
+}
+
 #[cfg(test)]
 mod testes {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn programado_soma_as_linhas_das_ops() {
+        let item = |cod_produto, quant| ItemOp {
+            cod_produto,
+            codigo_proprio: String::new(),
+            descricao: String::new(),
+            quant,
+            insumos: vec![],
+        };
+        let op = |codigo, itens| Op {
+            codigo,
+            tags: vec![],
+            obs: String::new(),
+            dt_inicio: String::new(),
+            dt_entrega: String::new(),
+            dt_cad: String::new(),
+            valor_total: 0.0,
+            itens,
+        };
+        let ops = [op(1, vec![item(10, 100.0), item(20, 5.0), item(10, 50.0)]), op(2, vec![item(10, 25.0)])];
+        let p = programado_por_produto(&ops);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[&10], 175.0);
+        assert_eq!(p[&20], 5.0);
+    }
+
+    #[test]
+    fn vendas_em_orcamento_por_produto() {
+        let vendas = [
+            json!({"codigo": 775, "nomeContato": "PRIME 2", "nomeVendedor": "Celma", "dtVenda": "2026-11-19", "dtEntrega": "2026-12-02",
+                "produtos": [
+                    {"codProduto": 451, "tipo": "produto", "quant": 1000},
+                    {"codProduto": 451, "tipo": "produto", "quant": "500"},
+                    {"codProduto": 459, "tipo": "produto", "quant": 200},
+                    {"codProduto": 9, "tipo": "servico", "quant": 1},
+                ]}),
+            json!({"codigo": 700, "nomeContato": "AAVA", "produtos": [{"codProduto": 451, "quant": 30}]}),
+            json!({"codigo": 701, "tags": ["Arquivado"], "produtos": [{"codProduto": 451, "quant": 99}]}),
+        ];
+        let mapa = vendas_por_produto(&vendas);
+        let capa = &mapa[&451];
+        assert_eq!(capa.iter().map(|i| (i.pv, i.quant)).collect::<Vec<_>>(), [(700, 30.0), (775, 1500.0)]);
+        assert_eq!((capa[1].cliente.as_str(), capa[1].dt_entrega.as_str()), ("PRIME 2", "2026-12-02"));
+        assert_eq!(mapa[&459][0].quant, 200.0);
+        assert!(!mapa.contains_key(&9), "serviço não conta");
+    }
 
     #[test]
     fn composicao_em_varias_linhas_e_somada() {

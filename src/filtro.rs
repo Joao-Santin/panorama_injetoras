@@ -3,12 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::trello::normalizar;
 
 /// Para que o item é usado. O eGestor não tem esse campo: vem do 1º dígito do
 /// código próprio (2 = produto final, 3 = MP, 4 = em processo, 5 = uso e consumo,
 /// 6 = embalagem; o resto, outros insumos).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TipoUso {
     MateriaPrima,
     ProdutoEmProcesso,
@@ -82,10 +84,13 @@ pub enum AcaoFiltro {
     Limpar,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Também guardado nos perfis de visualização (`perfis.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Filtro {
     pub categoria: Option<String>,
-    /// Começo do código próprio (normalmente os 2 primeiros dígitos).
+    /// Começo do código próprio (normalmente os 2 primeiros dígitos), como digitado. Pode ter
+    /// vários, separados por ";" ou ",": basta o código começar com um deles (ver `prefixos`).
     pub prefixo: String,
     /// O item precisa ter todas.
     pub tags: BTreeSet<String>,
@@ -96,8 +101,8 @@ impl Filtro {
     pub fn aplicar(&mut self, acao: AcaoFiltro) {
         match acao {
             AcaoFiltro::Categoria(c) => self.categoria = c,
-            // Só dígitos e no máximo 2: é o grupo do código próprio.
-            AcaoFiltro::Prefixo(s) => self.prefixo = s.chars().filter(|c| !c.is_whitespace()).take(2).collect(),
+            // O texto fica como digitado (com os separadores); só não deixa crescer sem fim.
+            AcaoFiltro::Prefixo(s) => self.prefixo = s.chars().take(80).collect(),
             AcaoFiltro::AdicionarTag(t) => {
                 self.tags.insert(t);
             }
@@ -112,15 +117,26 @@ impl Filtro {
     /// Quantos campos do filtro estão preenchidos (para o botão "Filtros (n)").
     pub fn ativos(&self) -> usize {
         usize::from(self.categoria.is_some())
-            + usize::from(!self.prefixo.is_empty())
+            + usize::from(self.prefixos().next().is_some())
             + usize::from(!self.tags.is_empty())
             + usize::from(self.tipo.is_some())
+    }
+
+    /// Os começos de código digitados: "21; 20,22" → 21, 20, 22 (vazios e espaços não contam).
+    pub fn prefixos(&self) -> impl Iterator<Item = &str> {
+        self.prefixo.split([';', ',']).map(str::trim).filter(|p| !p.is_empty())
+    }
+
+    /// Sem começo digitado aceita qualquer código; com vários, basta começar com um deles.
+    fn aceita_prefixo(&self, cod: &str) -> bool {
+        let mut prefixos = self.prefixos().peekable();
+        prefixos.peek().is_none() || prefixos.any(|p| cod.starts_with(p))
     }
 
     pub fn aceita(&self, codigo_proprio: &str, categoria: &str, tags: &[String]) -> bool {
         let cod = codigo_proprio.trim();
         self.categoria.as_deref().is_none_or(|c| c == categoria)
-            && cod.starts_with(self.prefixo.as_str())
+            && self.aceita_prefixo(cod)
             && self.tipo.is_none_or(|t| t == TipoUso::do_codigo(cod))
             && self.tags.iter().all(|t| tags.iter().any(|x| x.trim().eq_ignore_ascii_case(t.trim())))
     }
@@ -239,12 +255,26 @@ mod testes {
     }
 
     #[test]
+    fn varios_comecos_de_codigo() {
+        let mut f = Filtro::default();
+        f.aplicar(AcaoFiltro::Prefixo(" 21; 20 ,".into()));
+        assert_eq!(f.prefixos().collect::<Vec<_>>(), ["21", "20"]);
+        assert_eq!(f.ativos(), 1);
+        assert!(f.aceita("2100016", "", &[]));
+        assert!(f.aceita("2000016", "", &[]));
+        assert!(!f.aceita("6100606", "", &[]));
+        // Só separadores: é como se estivesse vazio.
+        f.aplicar(AcaoFiltro::Prefixo(" ; ,".into()));
+        assert_eq!(f.ativos(), 0);
+        assert!(f.aceita("6100606", "", &[]));
+    }
+
+    #[test]
     fn filtro_aceita() {
         let tags = vec!["Biplas".to_string(), "Prime".to_string()];
         let mut f = Filtro::default();
         assert!(f.aceita("2100016", "Injetados", &tags));
-        f.aplicar(AcaoFiltro::Prefixo("21x".into()));
-        assert_eq!(f.prefixo, "21");
+        f.aplicar(AcaoFiltro::Prefixo("21".into()));
         assert!(f.aceita("2100016", "Injetados", &tags));
         assert!(!f.aceita("2000016", "Injetados", &tags));
         f.aplicar(AcaoFiltro::AdicionarTag("prime".into()));

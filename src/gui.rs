@@ -23,7 +23,9 @@ use crate::{
     api::{self, Servidor},
     calculo::{self, Alerta, Necessidade, Resultado},
     coleta::{self, Analise, DadosBrutos, Progresso},
-    colunas::{AcaoColuna, Alvo, Coluna, ColunaNec, ColunaProd, ConfigColunas, CorColuna, Rgb},
+    colunas::{AcaoColuna, Alvo, Coluna, ColunaNec, ColunaPersonalizada, ColunaProd, ConfigColunas, CorColuna, Rgb},
+    formula::{self, Formato, Operador, Termo},
+    ordenacao::{self, Chave, OrdemColuna},
     config,
     conta::{self, Cadastro, Conta},
     estrutura::{self, Estrutura, MaterialSomado, No, TipoNo},
@@ -31,9 +33,10 @@ use crate::{
     fmt,
     historico::{self, ClienteAtivo, Registro},
     locais::{self, Locais},
-    modelo::{ItemComposicao, ItemOp, Op, Produto},
+    modelo::{ItemComposicao, ItemOp, ItemVenda, Op, Produto},
     notificacoes::{self, Aviso, EstadoSync},
     parcial::{self, Campos, Confirmacao, Grupo, Lancamento},
+    perfis::{self, Perfil, Visao},
     seletor_cor::{Hsv, Seletor},
     simulacao::{self, Simulacao, Simulado},
     trello::{self, Etapa, Situacao, Situacoes},
@@ -108,6 +111,8 @@ pub enum VisaoComposicao {
     /// Materiais da BOM somados: quanto de cada um o produto usa no geral.
     SomaMateriais,
     Custeio,
+    /// Pedidos de venda em orçamento com o item: cada PV e a quantidade.
+    Vendas,
 }
 
 /// Tabelas com colunas configuráveis.
@@ -117,7 +122,86 @@ pub enum Tabela {
     Produtos,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Tabela {
+    /// Nome da tabela no servidor (colunas e perfis).
+    fn no_servidor(self) -> &'static str {
+        match self {
+            Self::Necessidades => ColunaNec::TABELA,
+            Self::Produtos => ColunaProd::TABELA,
+        }
+    }
+}
+
+/// Painel "Perfil de visualização" de uma tabela.
+#[derive(Debug, Default)]
+struct PainelPerfis {
+    aberto: bool,
+    /// Perfis da conta nesta tabela, por nome.
+    lista: Vec<Perfil>,
+    /// Nome digitado para o perfil novo.
+    nome: String,
+    busca: String,
+    /// Último perfil aplicado ou salvo: o botão mostra o nome dele.
+    ativo: Option<i64>,
+    /// Perfil com a exclusão pedida (o segundo clique confirma).
+    excluir: Option<i64>,
+    enviando: bool,
+    erro: Option<String>,
+}
+
+impl PainelPerfis {
+    /// Lista nova do servidor: esquece o que se referia a perfis que sumiram.
+    fn receber_lista(&mut self, lista: Vec<Perfil>) {
+        let existe = |id: Option<i64>| id.filter(|id| lista.iter().any(|p| p.id == *id));
+        self.ativo = existe(self.ativo);
+        self.excluir = existe(self.excluir);
+        self.lista = lista;
+    }
+}
+
+/// O que o perfil guarda, do jeito que `App::visao_atual` monta: colunas normalizadas
+/// (as que surgiram depois entram no fim), ordenação preenchida e só os campos da tabela.
+fn visao_normalizada(tabela: Tabela, v: &Visao) -> Visao {
+    match tabela {
+        Tabela::Necessidades => Visao {
+            colunas: serde_json::to_value(ConfigColunas::<ColunaNec>::do_servidor(v.colunas.clone())).expect("serializável"),
+            filtro: v.filtro.clone(),
+            so_faltas: v.so_faltas,
+            juntar_locais: v.juntar_locais,
+            ordem: Some(v.ordem.unwrap_or(OrdemNec::PADRAO)),
+            ..Visao::default()
+        },
+        Tabela::Produtos => Visao {
+            colunas: serde_json::to_value(ConfigColunas::<ColunaProd>::do_servidor(v.colunas.clone())).expect("serializável"),
+            filtro: v.filtro.clone(),
+            so_usados: v.so_usados,
+            so_negativos: v.so_negativos,
+            juntar_locais: v.juntar_locais,
+            ..Visao::default()
+        },
+    }
+}
+
+/// Resumo do perfil na lista, ex.: "2 filtros · 15 colunas · atualizado em 24/11/2026 10:30".
+fn resumo_perfil(tabela: Tabela, p: &Perfil) -> String {
+    let v = visao_normalizada(tabela, &p.config);
+    let filtros = v.filtro.ativos()
+        + usize::from(v.so_faltas)
+        + usize::from(v.so_usados)
+        + usize::from(v.so_negativos)
+        + usize::from(v.juntar_locais);
+    let colunas = v.colunas["colunas"].as_array().map_or(0, |l| l.iter().filter(|c| c[1] == true).count());
+    let filtros = match filtros {
+        0 => "sem filtros".to_string(),
+        1 => "1 filtro".to_string(),
+        n => format!("{n} filtros"),
+    };
+    let hora = historico::hora_local(&p.atualizado_em);
+    let hora = hora.rsplit_once(':').map_or(hora.as_str(), |(h, _)| h); // sem os segundos
+    format!("{filtros} · {colunas} colunas · atualizado em {hora}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OrdemNec {
     CustoFalta,
     Falta,
@@ -128,6 +212,9 @@ pub enum OrdemNec {
 }
 
 impl OrdemNec {
+    /// Ordenação ao abrir o programa (e de perfis salvos sem ordenação).
+    const PADRAO: OrdemNec = Self::CustoFalta;
+
     const TODAS: [OrdemNec; 6] =
         [Self::CustoFalta, Self::Falta, Self::Necessidade, Self::Saldo, Self::SaldoOpsSimulacao, Self::Nome];
 
@@ -272,12 +359,30 @@ pub enum Message {
     BuscaNec(String),
     SoFaltas(bool),
     OrdemNec(OrdemNec),
+    /// Clique no cabeçalho de uma coluna: ordena por ela (ver `ordenacao::apos_clique`).
+    OrdenarNec(ColunaNec),
+    OrdenarProd(ColunaProd),
     ModoConfigNec(bool),
     /// Abre (ou fecha) o painel "Filtro de busca" da tabela.
     ModoFiltro(Tabela, bool),
     Filtro(Tabela, AcaoFiltro),
     /// Zera o filtro e desliga as opções "Somente..." e "Juntar locais" da tabela.
     LimparFiltros(Tabela),
+    /// Abre (ou fecha) o painel "Perfil de visualização" da tabela.
+    ModoPerfis(Tabela, bool),
+    PerfilNome(Tabela, String),
+    PerfilBusca(Tabela, String),
+    /// Salva os filtros e as colunas de agora num perfil novo, com o nome digitado.
+    PerfilCriar(Tabela),
+    PerfilAplicar(Tabela, i64),
+    /// Troca o que o perfil guarda pelos filtros e colunas de agora.
+    PerfilAtualizar(Tabela, i64),
+    /// Primeiro clique pede confirmação; o segundo exclui. `None` cancela.
+    PerfilExcluir(Tabela, Option<i64>),
+    /// Lista de perfis lida do servidor.
+    Perfis(Tabela, Result<Vec<Perfil>, String>),
+    /// Perfil criado, atualizado ou excluído: o id dele (`None` se excluído) e a lista nova.
+    PerfilGravado(Tabela, Result<(Option<i64>, Vec<Perfil>), String>),
     ModoSimulacoes(bool),
     SimBusca(String),
     SimEscolher(i64),
@@ -293,6 +398,8 @@ pub enum Message {
     GrupoRemover(i64),
     GrupoLimpar,
     Colunas(Tabela, AcaoColuna),
+    /// Editor de coluna personalizada do painel "Configurar colunas".
+    Formula(Tabela, AcaoFormula),
     /// Abre (ou fecha) o seletor de cores da coluna `usize` da tabela.
     CorAbrir(Tabela, usize),
     CorAlvo(Alvo),
@@ -453,6 +560,120 @@ pub struct EditorCor {
     hex: String,
 }
 
+/// Mudança pedida no editor de coluna personalizada.
+#[derive(Debug, Clone)]
+pub enum AcaoFormula {
+    /// Abre o editor: `None` = coluna nova, `Some(id)` = alterar uma existente.
+    Abrir(Option<u64>),
+    Nome(String),
+    /// Põe na fórmula a coluna `usize` de `Coluna::numericas()`.
+    Coluna(usize),
+    Operador(Operador),
+    AbreParentese,
+    FechaParentese,
+    /// O que está digitado no campo de número.
+    Numero(String),
+    InserirNumero,
+    /// Tira o último termo da fórmula.
+    Apagar,
+    Limpar,
+    Formato(Formato),
+    Salvar,
+    Cancelar,
+    /// Primeiro clique pede confirmação; o segundo exclui.
+    Excluir,
+}
+
+/// Coluna personalizada sendo criada ou alterada. Só vai para a configuração ao salvar.
+#[derive(Debug, Clone)]
+pub struct EditorFormula<C> {
+    /// `None` = coluna nova.
+    id: Option<u64>,
+    nome: String,
+    termos: Vec<Termo<C>>,
+    numero: String,
+    formato: Formato,
+    confirmar_exclusao: bool,
+    erro: Option<String>,
+}
+
+impl<C: Coluna> EditorFormula<C> {
+    fn novo(cfg: &ConfigColunas<C>, id: Option<u64>) -> Self {
+        let def = id.and_then(|id| cfg.personalizadas.iter().find(|p| p.id == id));
+        Self {
+            id: def.map(|p| p.id),
+            nome: def.map(|p| p.nome.clone()).unwrap_or_default(),
+            termos: def.map(|p| p.formula.clone()).unwrap_or_default(),
+            numero: String::new(),
+            formato: def.map_or_else(Formato::default, |p| p.formato),
+            confirmar_exclusao: false,
+            erro: None,
+        }
+    }
+}
+
+/// Aplica a ação no editor da tabela. Devolve `true` se a configuração de colunas mudou
+/// (criou, alterou ou excluiu uma coluna) e precisa ir para o servidor.
+fn tratar_formula<C: Coluna>(editor: &mut Option<EditorFormula<C>>, cfg: &mut ConfigColunas<C>, acao: AcaoFormula) -> bool {
+    if let AcaoFormula::Abrir(id) = acao {
+        *editor = Some(EditorFormula::novo(cfg, id));
+        return false;
+    }
+    let Some(e) = editor.as_mut() else { return false };
+    let mexeu_na_formula = !matches!(acao, AcaoFormula::Excluir | AcaoFormula::Numero(_));
+    if mexeu_na_formula {
+        e.confirmar_exclusao = false;
+        e.erro = None;
+    }
+    match acao {
+        AcaoFormula::Abrir(_) => unreachable!("tratado acima"),
+        AcaoFormula::Nome(s) => e.nome = s,
+        AcaoFormula::Coluna(i) => {
+            if let Some(&c) = C::numericas().get(i) {
+                e.termos.push(Termo::Coluna(c));
+            }
+        }
+        AcaoFormula::Operador(o) => e.termos.push(Termo::Operador(o)),
+        AcaoFormula::AbreParentese => e.termos.push(Termo::AbreParentese),
+        AcaoFormula::FechaParentese => e.termos.push(Termo::FechaParentese),
+        AcaoFormula::Numero(s) => e.numero = s,
+        AcaoFormula::InserirNumero => match fmt::ler_qtd(&e.numero) {
+            Some(n) => {
+                e.termos.push(Termo::Numero(n));
+                e.numero.clear();
+            }
+            None => e.erro = Some("Número inválido. Use vírgula para os decimais, ex.: 1,5.".into()),
+        },
+        AcaoFormula::Apagar => {
+            e.termos.pop();
+        }
+        AcaoFormula::Limpar => e.termos.clear(),
+        AcaoFormula::Formato(f) => e.formato = f,
+        AcaoFormula::Cancelar => *editor = None,
+        AcaoFormula::Salvar => {
+            let problema = cfg.problema_no_nome(&e.nome, e.id).or_else(|| formula::validar(&e.termos).err());
+            if let Some(p) = problema {
+                e.erro = Some(p);
+                return false;
+            }
+            cfg.salvar_personalizada(e.id, &e.nome, e.termos.clone(), e.formato);
+            *editor = None;
+            return true;
+        }
+        AcaoFormula::Excluir => {
+            let Some(id) = e.id else { return false };
+            if !e.confirmar_exclusao {
+                e.confirmar_exclusao = true;
+                return false;
+            }
+            cfg.excluir_personalizada(id);
+            *editor = None;
+            return true;
+        }
+    }
+    false
+}
+
 /// Cor inicial do seletor quando a coluna ainda usa a padrão: amarelo claro
 /// para o fundo, azul escuro para o texto.
 fn hsv_inicial(cor: CorColuna, alvo: Alvo) -> Hsv {
@@ -479,12 +700,17 @@ pub struct App {
     busca_nec: String,
     so_faltas: bool,
     ordem_nec: OrdemNec,
+    /// Ordenação pelo cabeçalho; vale sobre `ordem_nec`. `None` = a ordem normal.
+    ordem_col_nec: Option<OrdemColuna<ColunaNec>>,
+    ordem_col_prod: Option<OrdemColuna<ColunaProd>>,
     config_nec: ConfigColunas<ColunaNec>,
     modo_config_nec: bool,
     filtro_nec: Filtro,
     modo_filtro_nec: bool,
     filtro_prod: Filtro,
     modo_filtro_prod: bool,
+    perfis_nec: PainelPerfis,
+    perfis_prod: PainelPerfis,
     modo_simulacoes: bool,
     simulacoes: Vec<Simulacao>,
     /// Necessidades em uso (geral ou do grupo) somadas às simulações. É o que a tabela mostra.
@@ -530,6 +756,9 @@ pub struct App {
     modo_config_prod: bool,
     /// Seletor de cores aberto no painel "Configurar colunas".
     editor_cor: Option<EditorCor>,
+    /// Editor de coluna personalizada aberto (um por tabela).
+    formula_nec: Option<EditorFormula<ColunaNec>>,
+    formula_prod: Option<EditorFormula<ColunaProd>>,
     produto_sel: Option<i64>,
     pagina_prod: usize,
     visao_composicao: VisaoComposicao,
@@ -590,7 +819,7 @@ fn em_segundo_plano<T: Send + 'static>(
 /// (ex.: "Usuário ou senha incorretos."), para mostrar na tela.
 fn em_segundo_plano_curto<T: Send + 'static>(
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-    msg: fn(Result<T, String>) -> Message,
+    msg: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
 ) -> Task<Message> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
@@ -639,6 +868,22 @@ fn carregar_colunas() -> Task<Message> {
             Ok(Recarga::Colunas(ler(&srv)?, ler(&srv)?))
         },
         Message::Recarga,
+    )
+}
+
+/// Perfis de visualização da conta na tabela.
+fn carregar_perfis(tabela: Tabela) -> Task<Message> {
+    em_segundo_plano_curto(move || perfis::listar(tabela.no_servidor()), move |r| Message::Perfis(tabela, r))
+}
+
+/// Cria, atualiza ou exclui um perfil (`f` devolve o id dele) e relê a lista.
+fn gravar_perfil(tabela: Tabela, f: impl FnOnce(&'static str) -> anyhow::Result<Option<i64>> + Send + 'static) -> Task<Message> {
+    em_segundo_plano_curto(
+        move || {
+            let id = f(tabela.no_servidor())?;
+            Ok((id, perfis::listar(tabela.no_servidor())?))
+        },
+        move |r| Message::PerfilGravado(tabela, r),
     )
 }
 
@@ -724,13 +969,17 @@ impl App {
             aba: Aba::Resumo,
             busca_nec: String::new(),
             so_faltas: false,
-            ordem_nec: OrdemNec::CustoFalta,
+            ordem_nec: OrdemNec::PADRAO,
+            ordem_col_nec: None,
+            ordem_col_prod: None,
             config_nec: ConfigColunas::default(),
             modo_config_nec: false,
             filtro_nec: Filtro::default(),
             modo_filtro_nec: false,
             filtro_prod: Filtro::default(),
             modo_filtro_prod: false,
+            perfis_nec: PainelPerfis::default(),
+            perfis_prod: PainelPerfis::default(),
             modo_simulacoes: false,
             simulacoes: Vec::new(),
             simulado: Simulado::default(),
@@ -763,6 +1012,8 @@ impl App {
             config_prod: ConfigColunas::default(),
             modo_config_prod: false,
             editor_cor: None,
+            formula_nec: None,
+            formula_prod: None,
             produto_sel: None,
             pagina_prod: 0,
             visao_composicao: VisaoComposicao::Direta,
@@ -936,12 +1187,25 @@ impl App {
             }
             Message::BuscaNec(s) => self.busca_nec = s,
             Message::SoFaltas(b) => self.so_faltas = b,
-            Message::OrdemNec(o) => self.ordem_nec = o,
+            // Escolher a ordem na lista desfaz a ordenação pelo cabeçalho.
+            Message::OrdemNec(o) => {
+                self.ordem_nec = o;
+                self.ordem_col_nec = None;
+            }
+            Message::OrdenarNec(c) => self.ordem_col_nec = ordenacao::apos_clique(self.ordem_col_nec, c),
+            Message::OrdenarProd(c) => {
+                self.ordem_col_prod = ordenacao::apos_clique(self.ordem_col_prod, c);
+                return self.ir_para_pagina_prod(0);
+            }
             // Os dois painéis ocupam o mesmo lugar: abrir um fecha o outro.
             Message::ModoConfigNec(b) => {
                 self.modo_config_nec = b;
                 self.modo_simulacoes &= !b;
                 self.modo_filtro_nec &= !b;
+                self.perfis_nec.aberto &= !b;
+                if !b {
+                    self.formula_nec = None;
+                }
                 if !b && self.editor_cor.as_ref().is_some_and(|e| e.tabela == Tabela::Necessidades) {
                     return self.fechar_editor_cor(true);
                 }
@@ -950,6 +1214,7 @@ impl App {
                 self.modo_simulacoes = b;
                 self.modo_config_nec &= !b;
                 self.modo_filtro_nec &= !b;
+                self.perfis_nec.aberto &= !b;
                 if b && self.editor_cor.as_ref().is_some_and(|e| e.tabela == Tabela::Necessidades) {
                     return self.fechar_editor_cor(true);
                 }
@@ -966,6 +1231,7 @@ impl App {
                         self.modo_config_prod &= !b;
                     }
                 }
+                self.perfis_mut(tabela).aberto &= !b;
                 if b && self.editor_cor.as_ref().is_some_and(|e| e.tabela == tabela) {
                     return self.fechar_editor_cor(true);
                 }
@@ -988,6 +1254,100 @@ impl App {
                 self.so_negativos = false;
                 self.juntar_locais = false;
                 return self.ir_para_pagina_prod(0);
+            }
+            Message::ModoPerfis(tabela, b) => {
+                match tabela {
+                    Tabela::Necessidades => {
+                        self.modo_config_nec &= !b;
+                        self.modo_simulacoes &= !b;
+                        self.modo_filtro_nec &= !b;
+                    }
+                    Tabela::Produtos => {
+                        self.modo_config_prod &= !b;
+                        self.modo_filtro_prod &= !b;
+                    }
+                }
+                let p = self.perfis_mut(tabela);
+                p.aberto = b;
+                p.excluir = None;
+                p.erro = None;
+                if b {
+                    let antes = if self.editor_cor.as_ref().is_some_and(|e| e.tabela == tabela) {
+                        self.fechar_editor_cor(true)
+                    } else {
+                        Task::none()
+                    };
+                    return Task::batch([antes, carregar_perfis(tabela)]);
+                }
+            }
+            Message::PerfilNome(tabela, s) => {
+                let p = self.perfis_mut(tabela);
+                p.nome = s;
+                p.erro = None;
+            }
+            Message::PerfilBusca(tabela, s) => self.perfis_mut(tabela).busca = s,
+            Message::PerfilCriar(tabela) => {
+                let visao = self.visao_atual(tabela);
+                let p = self.perfis_mut(tabela);
+                let nome = p.nome.trim().to_string();
+                if p.enviando || nome.is_empty() {
+                    return Task::none();
+                }
+                if p.lista.iter().any(|x| x.nome.to_lowercase() == nome.to_lowercase()) {
+                    p.erro = Some(format!("Você já tem um perfil chamado \"{nome}\". Use outro nome ou \"Atualizar\" no existente."));
+                    return Task::none();
+                }
+                p.enviando = true;
+                p.erro = None;
+                return gravar_perfil(tabela, move |t| perfis::criar(t, &nome, &visao).map(Some));
+            }
+            Message::PerfilAtualizar(tabela, id) => {
+                let visao = self.visao_atual(tabela);
+                let p = self.perfis_mut(tabela);
+                if p.enviando {
+                    return Task::none();
+                }
+                p.enviando = true;
+                p.erro = None;
+                p.excluir = None;
+                return gravar_perfil(tabela, move |t| perfis::atualizar(t, id, &visao).map(|_| Some(id)));
+            }
+            Message::PerfilExcluir(tabela, pedido) => {
+                let p = self.perfis_mut(tabela);
+                match pedido {
+                    Some(id) if p.excluir == Some(id) && !p.enviando => {
+                        p.enviando = true;
+                        p.erro = None;
+                        return gravar_perfil(tabela, move |t| perfis::excluir(t, id).map(|_| None));
+                    }
+                    _ => p.excluir = pedido,
+                }
+            }
+            Message::PerfilAplicar(tabela, id) => return self.aplicar_perfil(tabela, id),
+            Message::Perfis(tabela, r) => {
+                let p = self.perfis_mut(tabela);
+                match r {
+                    Ok(lista) => p.receber_lista(lista),
+                    Err(e) => p.erro = Some(format!("Não consegui ler os perfis: {e}")),
+                }
+            }
+            Message::PerfilGravado(tabela, r) => {
+                let p = self.perfis_mut(tabela);
+                p.enviando = false;
+                match r {
+                    Ok((id, lista)) => {
+                        if id.is_some() {
+                            // Criado agora ou atualizado: é o que está na tela.
+                            if !p.lista.iter().any(|x| Some(x.id) == id) {
+                                p.nome.clear();
+                            }
+                            p.ativo = id;
+                        }
+                        p.excluir = None;
+                        p.receber_lista(lista);
+                    }
+                    Err(e) => p.erro = Some(e),
+                }
             }
             Message::SimBusca(s) => {
                 self.busca_sim = s;
@@ -1069,6 +1429,15 @@ impl App {
                     Tabela::Produtos => self.config_prod.aplicar(acao),
                 }
                 return Task::batch([antes, self.gravar_colunas(tabela)]);
+            }
+            Message::Formula(tabela, acao) => {
+                // Criar ou excluir uma coluna muda as posições: o seletor de cores grava e fecha antes.
+                let antes = self.fechar_editor_cor(true);
+                let mudou = match tabela {
+                    Tabela::Necessidades => tratar_formula(&mut self.formula_nec, &mut self.config_nec, acao),
+                    Tabela::Produtos => tratar_formula(&mut self.formula_prod, &mut self.config_prod, acao),
+                };
+                return if mudou { Task::batch([antes, self.gravar_colunas(tabela)]) } else { antes };
             }
             Message::CorAbrir(tabela, i) => {
                 let mesmo = self.editor_cor.as_ref().is_some_and(|e| e.tabela == tabela && e.i == i);
@@ -1194,6 +1563,10 @@ impl App {
             Message::ModoConfigProd(b) => {
                 self.modo_config_prod = b;
                 self.modo_filtro_prod &= !b;
+                self.perfis_prod.aberto &= !b;
+                if !b {
+                    self.formula_prod = None;
+                }
                 if !b && self.editor_cor.as_ref().is_some_and(|e| e.tabela == Tabela::Produtos) {
                     return self.fechar_editor_cor(true);
                 }
@@ -1520,6 +1893,112 @@ impl App {
         self.gravar(pedido)
     }
 
+    // ------------------------------------------- perfis de visualização ---
+
+    fn perfis(&self, tabela: Tabela) -> &PainelPerfis {
+        match tabela {
+            Tabela::Necessidades => &self.perfis_nec,
+            Tabela::Produtos => &self.perfis_prod,
+        }
+    }
+
+    fn perfis_mut(&mut self, tabela: Tabela) -> &mut PainelPerfis {
+        match tabela {
+            Tabela::Necessidades => &mut self.perfis_nec,
+            Tabela::Produtos => &mut self.perfis_prod,
+        }
+    }
+
+    /// O que o perfil mostra. As colunas personalizadas valem como estão agora: uma fórmula
+    /// alterada depois de salvar o perfil não volta atrás, e as criadas depois ficam (ocultas).
+    fn visao_do_perfil(&self, tabela: Tabela, perfil: &Perfil) -> Visao {
+        let mut v = visao_normalizada(tabela, &perfil.config);
+        v.colunas = match tabela {
+            Tabela::Necessidades => serde_json::to_value(
+                ConfigColunas::<ColunaNec>::do_servidor(v.colunas).com_personalizadas_de(&self.config_nec),
+            ),
+            Tabela::Produtos => serde_json::to_value(
+                ConfigColunas::<ColunaProd>::do_servidor(v.colunas).com_personalizadas_de(&self.config_prod),
+            ),
+        }
+        .expect("serializável");
+        v
+    }
+
+    /// Filtros e colunas da tabela como estão agora, para guardar num perfil.
+    fn visao_atual(&self, tabela: Tabela) -> Visao {
+        match tabela {
+            Tabela::Necessidades => Visao {
+                colunas: serde_json::to_value(&self.config_nec).expect("serializável"),
+                filtro: self.filtro_nec.clone(),
+                so_faltas: self.so_faltas,
+                juntar_locais: self.juntar_locais_nec,
+                ordem: Some(self.ordem_nec),
+                ..Visao::default()
+            },
+            Tabela::Produtos => Visao {
+                colunas: serde_json::to_value(&self.config_prod).expect("serializável"),
+                filtro: self.filtro_prod.clone(),
+                so_usados: self.so_usados,
+                so_negativos: self.so_negativos,
+                juntar_locais: self.juntar_locais,
+                ..Visao::default()
+            },
+        }
+    }
+
+    /// O perfil aplicado (ou salvo) por último, e se os filtros ou colunas já mudaram desde então.
+    fn perfil_em_uso(&self, tabela: Tabela) -> Option<(&Perfil, bool)> {
+        let p = self.perfis(tabela);
+        let perfil = p.lista.iter().find(|x| Some(x.id) == p.ativo)?;
+        Some((perfil, self.visao_do_perfil(tabela, perfil) != self.visao_atual(tabela)))
+    }
+
+    /// Passa a usar os filtros e as colunas do perfil. As colunas também viram as
+    /// colunas atuais da conta (como se tivessem sido configuradas à mão).
+    fn aplicar_perfil(&mut self, tabela: Tabela, id: i64) -> Task<Message> {
+        let Some(v) = self.perfis(tabela).lista.iter().find(|p| p.id == id).map(|p| self.visao_do_perfil(tabela, p)) else {
+            return Task::none();
+        };
+        // As colunas vêm do perfil: a cor que estava em edição se perde.
+        if self.editor_cor.as_ref().is_some_and(|e| e.tabela == tabela) {
+            self.editor_cor = None;
+        }
+        let p = self.perfis_mut(tabela);
+        p.ativo = Some(id);
+        p.excluir = None;
+        p.erro = None;
+        match tabela {
+            Tabela::Necessidades => {
+                let colunas = ConfigColunas::do_servidor(v.colunas);
+                let mudou_colunas = colunas != self.config_nec;
+                self.config_nec = colunas;
+                self.filtro_nec = v.filtro;
+                self.so_faltas = v.so_faltas;
+                self.ordem_nec = v.ordem.unwrap_or(OrdemNec::PADRAO);
+                let juntar = if self.juntar_locais_nec != v.juntar_locais {
+                    self.update(Message::JuntarLocaisNec(v.juntar_locais))
+                } else {
+                    Task::none()
+                };
+                let gravar = if mudou_colunas { self.gravar_colunas(tabela) } else { Task::none() };
+                Task::batch([juntar, gravar])
+            }
+            Tabela::Produtos => {
+                let colunas = ConfigColunas::do_servidor(v.colunas);
+                let mudou_colunas = colunas != self.config_prod;
+                self.config_prod = colunas;
+                self.filtro_prod = v.filtro;
+                self.so_usados = v.so_usados;
+                self.so_negativos = v.so_negativos;
+                // Também volta à primeira página.
+                let juntar = self.update(Message::JuntarLocais(v.juntar_locais));
+                let gravar = if mudou_colunas { self.gravar_colunas(tabela) } else { Task::none() };
+                Task::batch([juntar, gravar])
+            }
+        }
+    }
+
     fn cores_coluna(&self, tabela: Tabela, i: usize) -> CorColuna {
         match tabela {
             Tabela::Necessidades => self.config_nec.colunas.get(i).map(|&(c, _)| self.config_nec.cor_de(c)),
@@ -1620,6 +2099,9 @@ impl App {
 
     /// Esquece os dados lidos do servidor (trocou de servidor ou saiu da conta).
     fn limpar_dados(&mut self) {
+        // Perfis são da conta (e do servidor): o próximo a entrar não vê os deste.
+        self.perfis_nec = PainelPerfis::default();
+        self.perfis_prod = PainelPerfis::default();
         self.historico.clear();
         self.hist_usuarios.clear();
         self.ativos.clear();
@@ -1649,6 +2131,8 @@ impl App {
                     carregar_egestor(),
                     carregar_trello(),
                     carregar_colunas(),
+                    carregar_perfis(Tabela::Necessidades),
+                    carregar_perfis(Tabela::Produtos),
                     carregar_simulacoes(),
                     carregar_parciais(),
                     self.recarregar_config_visivel(),
@@ -1690,6 +2174,8 @@ impl App {
             },
             Aviso::Dados(recurso) => match recurso.as_str() {
                 "colunas" => carregar_colunas(),
+                // A mesma conta mudou um perfil em outro computador.
+                "perfis" => Task::batch([carregar_perfis(Tabela::Necessidades), carregar_perfis(Tabela::Produtos)]),
                 "simulacoes" => carregar_simulacoes(),
                 "parciais" => Task::batch([carregar_parciais(), self.carregar_confirmacoes()]),
                 "historico" if self.aba == Aba::Configuracoes && self.cfg_sub == SubConfig::Historico => {
@@ -2510,7 +2996,12 @@ impl App {
         // ordenação é estável, então a escolhida desempata notas iguais).
         linhas.sort_by(|(_, x), (_, y)| self.ordem_nec.comparar(x, y));
         linhas.sort_by(|(x, _), (y, _)| y.cmp(x));
-        let linhas: Vec<&'a Necessidade> = linhas.into_iter().map(|(_, n)| n).collect();
+        // Clicando num cabeçalho, a coluna manda; o resto desempata (a ordenação é estável).
+        let mut linhas: Vec<&'a Necessidade> = linhas.into_iter().map(|(_, n)| n).collect();
+        if let Some(o) = self.ordem_col_nec.filter(|o| self.config_nec.visiveis().any(|c| c == o.coluna)) {
+            linhas = ordenar_por_coluna(linhas, o.direcao, |n| chave_necessidade(o.coluna, n, &self.config_nec));
+        }
+        let linhas = linhas;
         let custo_total: f64 = linhas.iter().map(|n| n.custo_falta()).sum();
 
         let filtros = row![
@@ -2520,6 +3011,7 @@ impl App {
             space::horizontal(),
             text(format!("{} materiais  ·  custo das faltas listadas: {}", linhas.len(), fmt::moeda(custo_total))).size(13),
             botao_filtro(Tabela::Necessidades, self.modo_filtro_nec, self.ativos_nec()),
+            self.botao_perfis(Tabela::Necessidades),
             button(text(if self.modo_simulacoes {
                 "Fechar simulações".to_string()
             } else {
@@ -2537,22 +3029,33 @@ impl App {
         // O cabeçalho é uma tabela à parte, fora da rolagem, para não descer com a lista. As colunas
         // são todas proporcionais: com a mesma largura disponível, as duas tabelas ficam alinhadas.
         // O espaçamento das células fica dentro delas (`pintar`), para a cor preencher a coluna.
-        let titulos: Vec<_> = self.config_nec.visiveis().map(|c| coluna_necessidade(c, self.config_nec.cor_de(c), sel, locais_nec, cab(c.rotulo()).into())).collect();
+        let ordem = self.ordem_col_nec.filter(|o| self.config_nec.visiveis().any(|c| c == o.coluna));
+        let titulos: Vec<_> = self
+            .config_nec
+            .visiveis()
+            .map(|c| {
+                let seta = ordem.filter(|o| o.coluna == c).map(|o| o.direcao);
+                let titulo = cab_ordenavel(self.config_nec.rotulo(c), self.config_nec.cor_de(c), seta, Message::OrdenarNec(c));
+                coluna_necessidade(c, sel, locais_nec, &self.config_nec, titulo)
+            })
+            .collect();
         let sem_linhas: [&'a Necessidade; 0] = [];
         let cabecalho = container(table::table(titulos, sem_linhas).padding(0).width(Fill))
             .padding(iced::Padding { right: FOLGA_ROLAGEM, ..iced::Padding::ZERO })
             .width(Fill)
             .style(container::rounded_box);
-        let colunas: Vec<_> = self.config_nec.visiveis().map(|c| coluna_necessidade(c, self.config_nec.cor_de(c), sel, locais_nec, space().into())).collect();
+        let colunas: Vec<_> = self.config_nec.visiveis().map(|c| coluna_necessidade(c, sel, locais_nec, &self.config_nec, space().into())).collect();
         let lista = rolagem(table::table(colunas, linhas).padding(0).width(Fill)).height(Fill);
         let tabela = column![cabecalho, lista].width(Fill);
         // Em modo de configuração, o painel fica à direita da tabela (prévia ao vivo).
         let tabela: Element<'a, Message> = if self.modo_config_nec {
-            row![container(tabela).width(Fill), view_config_colunas(&self.config_nec, Tabela::Necessidades, self.editor_cor.as_ref())].spacing(12).into()
+            row![container(tabela).width(Fill), view_config_colunas(&self.config_nec, Tabela::Necessidades, self.editor_cor.as_ref(), self.formula_nec.as_ref())].spacing(12).into()
         } else if self.modo_simulacoes {
             row![container(tabela).width(Fill), self.view_simulacoes(a)].spacing(12).into()
         } else if self.modo_filtro_nec {
             row![container(tabela).width(Fill), self.view_filtro(a, Tabela::Necessidades)].spacing(12).into()
+        } else if self.perfis_nec.aberto {
+            row![container(tabela).width(Fill), self.view_perfis(Tabela::Necessidades)].spacing(12).into()
         } else {
             tabela.into()
         };
@@ -2618,7 +3121,7 @@ impl App {
         })
         .text_size(13)
         .width(Fill);
-        let prefixo = text_input("Ex.: 21", &f.prefixo)
+        let prefixo = text_input("Ex.: 21; 20 (pesquisa múltipla) ou 21 (pesquisa única)", &f.prefixo)
             .on_input(move |s| acao(AcaoFiltro::Prefixo(s)))
             .size(13)
             .width(Fill);
@@ -2668,6 +3171,124 @@ impl App {
             button(text("Limpar filtros").size(13))
                 .style(button::secondary)
                 .on_press_maybe((ativos > 0).then_some(Message::LimparFiltros(tabela))),
+        );
+
+        container(scrollable(col.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill))
+            .padding(12)
+            .width(360)
+            .height(Fill)
+            .style(container::bordered_box)
+            .into()
+    }
+
+    /// Botão "Perfil de visualização": mostra o perfil em uso, com "*" se os filtros ou
+    /// as colunas já mudaram desde que ele foi aplicado.
+    fn botao_perfis(&self, tabela: Tabela) -> Element<'_, Message> {
+        let p = self.perfis(tabela);
+        let em_uso = self.perfil_em_uso(tabela);
+        let rotulo = match (p.aberto, em_uso) {
+            (true, _) => "Fechar perfis".to_string(),
+            (false, Some((perfil, false))) => format!("Perfil: {}", perfil.nome),
+            (false, Some((perfil, true))) => format!("Perfil: {} *", perfil.nome),
+            (false, None) => "Perfil de visualização".to_string(),
+        };
+        let estilo: EstiloBotao = if p.aberto || em_uso.is_some() { button::primary } else { button::secondary };
+        button(text(rotulo).size(13)).style(estilo).on_press(Message::ModoPerfis(tabela, !p.aberto)).into()
+    }
+
+    /// Painel lateral "Perfil de visualização": salvar os filtros e as colunas de agora
+    /// com um nome, e buscar, aplicar, atualizar ou excluir os perfis da conta.
+    fn view_perfis(&self, tabela: Tabela) -> Element<'_, Message> {
+        let p = self.perfis(tabela);
+        let em_uso = self.perfil_em_uso(tabela);
+        let pode_criar = !p.enviando && !p.nome.trim().is_empty();
+        let mut col = column![
+            text("Perfil de visualização").size(15).font(NEGRITO),
+            text(
+                "Guarde os filtros e as colunas (ordem, visibilidade e cores) desta aba com um nome, \
+                 para voltar a eles quando quiser. Só você vê os seus perfis."
+            )
+            .size(12)
+            .style(text::secondary),
+            rule::horizontal(1),
+            campo_filtro(
+                "Novo perfil com os filtros e colunas de agora",
+                row![
+                    text_input("Nome do perfil...", &p.nome)
+                        .on_input(move |s| Message::PerfilNome(tabela, s))
+                        .on_submit_maybe(pode_criar.then_some(Message::PerfilCriar(tabela)))
+                        .size(13)
+                        .width(Fill),
+                    button(text("Salvar").size(13)).on_press_maybe(pode_criar.then_some(Message::PerfilCriar(tabela))),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            ),
+        ]
+        .spacing(12);
+        if let Some(e) = &p.erro {
+            col = col.push(text(e.as_str()).size(12).style(text::danger));
+        }
+        col = col.push(rule::horizontal(1));
+        col = col.push(text(format!("Meus perfis ({})", p.lista.len())).size(13).font(NEGRITO));
+        if p.lista.is_empty() {
+            col = col.push(text("Você ainda não tem perfis nesta aba.").size(12).style(text::secondary));
+        } else {
+            col = col.push(
+                text_input("Buscar perfil...", &p.busca).on_input(move |s| Message::PerfilBusca(tabela, s)).size(13).width(Fill),
+            );
+        }
+        let busca = Busca::nova(&p.busca);
+        let achados: Vec<&Perfil> = p.lista.iter().filter(|x| busca.nota([x.nome.as_str()]).is_some()).collect();
+        if achados.is_empty() && !p.lista.is_empty() {
+            col = col.push(text("Nenhum perfil com esse nome.").size(12).style(text::secondary));
+        }
+        for perfil in achados {
+            let id = perfil.id;
+            let situacao = match em_uso {
+                Some((x, false)) if x.id == id => Some(text("em uso").size(11).style(text::success)),
+                Some((x, true)) if x.id == id => Some(text("em uso, com mudanças").size(11).style(text::warning)),
+                _ => None,
+            };
+            let mut titulo = row![text(perfil.nome.as_str()).size(13).font(NEGRITO), space::horizontal()].spacing(6).align_y(Center);
+            if let Some(s) = situacao {
+                titulo = titulo.push(s);
+            }
+            let livre = !p.enviando;
+            let acoes = if p.excluir == Some(id) {
+                row![
+                    text("Excluir este perfil?").size(12),
+                    space::horizontal(),
+                    button(text("Excluir").size(12))
+                        .style(button::danger)
+                        .on_press_maybe(livre.then_some(Message::PerfilExcluir(tabela, Some(id)))),
+                    button(text("Cancelar").size(12)).style(button::secondary).on_press(Message::PerfilExcluir(tabela, None)),
+                ]
+            } else {
+                row![
+                    button(text("Aplicar").size(12)).on_press(Message::PerfilAplicar(tabela, id)),
+                    button(text("Atualizar").size(12))
+                        .style(button::secondary)
+                        .on_press_maybe(livre.then_some(Message::PerfilAtualizar(tabela, id))),
+                    space::horizontal(),
+                    button(text("Excluir").size(12))
+                        .style(button::secondary)
+                        .on_press_maybe(livre.then_some(Message::PerfilExcluir(tabela, Some(id)))),
+                ]
+            }
+            .spacing(6)
+            .align_y(Center);
+            col = col.push(
+                container(
+                    column![titulo, text(resumo_perfil(tabela, perfil)).size(11).style(text::secondary), acoes].spacing(6),
+                )
+                .padding(8)
+                .width(Fill)
+                .style(container::bordered_box),
+            );
+        }
+        col = col.push(
+            text("\"Atualizar\" troca o que o perfil guarda pelos filtros e colunas de agora.").size(11).style(text::secondary),
         );
 
         container(scrollable(col.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill))
@@ -3430,10 +4051,16 @@ impl App {
     // ------------------------------------------------------- Produtos ---
 
     fn view_produtos<'a>(&'a self, a: &'a Analise) -> Element<'a, Message> {
+        let ctx = CtxProd { a, produzido: &self.produzido_parcial, locais: self.locais_juntados(), cfg: &self.config_prod };
         let mut todos = self.produtos_filtrados(a);
         // Com texto na busca, os mais parecidos vêm primeiro. O código desempata descrições
         // iguais, para cada item ficar sempre na mesma página.
         todos.sort_by(|(nx, x), (ny, y)| ny.cmp(nx).then(x.descricao.cmp(&y.descricao)).then(x.codigo.cmp(&y.codigo)));
+        // Clicando num cabeçalho, a coluna manda; a ordem de cima desempata (ordenação estável).
+        let ordem = self.ordem_col_prod.filter(|o| self.config_prod.visiveis().any(|c| c == o.coluna));
+        if let Some(o) = ordem {
+            todos = ordenar_por_coluna(todos, o.direcao, |(_, p)| ctx.chave(o.coluna, p));
+        }
         let pag = Paginacao::de(todos.len(), self.pagina_prod);
         let linhas: Vec<&Produto> = todos[pag.inicio..pag.fim].iter().map(|(_, p)| *p).collect();
 
@@ -3444,19 +4071,26 @@ impl App {
             space::horizontal(),
             text(format!("{} produtos", pag.total)).size(13),
             botao_filtro(Tabela::Produtos, self.modo_filtro_prod, self.ativos_prod()),
+            self.botao_perfis(Tabela::Produtos),
             botao_config_colunas(self.modo_config_prod, Message::ModoConfigProd(!self.modo_config_prod)),
         ]
         .spacing(14)
         .align_y(Center);
 
         let sel = self.produto_sel;
-        let locais = self.locais_juntados();
         let coluna = |c: ColunaProd, cabecalho: Element<'a, Message>| {
-            coluna_produto(c, self.config_prod.cor_de(c), a, sel, &self.produzido_parcial, locais, cabecalho)
+            coluna_produto(c, ctx, sel, cabecalho)
         };
         // Como na aba Necessidades: o cabeçalho é uma tabela à parte, fora da rolagem, para não
         // descer com a lista. Com as mesmas colunas proporcionais, as duas tabelas ficam alinhadas.
-        let titulos: Vec<_> = self.config_prod.visiveis().map(|c| coluna(c, cab(c.rotulo()).into())).collect();
+        let titulos: Vec<_> = self
+            .config_prod
+            .visiveis()
+            .map(|c| {
+                let seta = ordem.filter(|o| o.coluna == c).map(|o| o.direcao);
+                coluna(c, cab_ordenavel(self.config_prod.rotulo(c), self.config_prod.cor_de(c), seta, Message::OrdenarProd(c)))
+            })
+            .collect();
         let sem_linhas: [&'a Produto; 0] = [];
         let cabecalho = container(table::table(titulos, sem_linhas).padding(0).width(Fill))
             .padding(iced::Padding { right: FOLGA_ROLAGEM, ..iced::Padding::ZERO })
@@ -3474,9 +4108,11 @@ impl App {
         let tabela = tabela.push(column![cabecalho, rolagem(lista).id(ID_LISTA_PRODUTOS).height(Fill)].width(Fill));
         // Em modo de configuração, o painel fica à direita da tabela (prévia ao vivo).
         let tabela: Element<'a, Message> = if self.modo_config_prod {
-            row![container(tabela).width(Fill), view_config_colunas(&self.config_prod, Tabela::Produtos, self.editor_cor.as_ref())].spacing(12).into()
+            row![container(tabela).width(Fill), view_config_colunas(&self.config_prod, Tabela::Produtos, self.editor_cor.as_ref(), self.formula_prod.as_ref())].spacing(12).into()
         } else if self.modo_filtro_prod {
             row![container(tabela).width(Fill), self.view_filtro(a, Tabela::Produtos)].spacing(12).into()
+        } else if self.perfis_prod.aberto {
+            row![container(tabela).width(Fill), self.view_perfis(Tabela::Produtos)].spacing(12).into()
         } else {
             tabela.into()
         };
@@ -3486,7 +4122,7 @@ impl App {
             Some(p) => {
                 // A árvore multinível precisa de mais espaço que a composição direta.
                 let (lista, banner) = match self.visao_composicao {
-                    VisaoComposicao::Direta => (3, 2),
+                    VisaoComposicao::Direta | VisaoComposicao::Vendas => (3, 2),
                     VisaoComposicao::Bom | VisaoComposicao::SomaMateriais | VisaoComposicao::Custeio => (1, 2),
                 };
                 tela = tela.push(container(tabela).height(FillPortion(lista)));
@@ -3534,11 +4170,12 @@ fn botao_config_colunas<'a>(ativo: bool, ao_clicar: Message) -> Element<'a, Mess
         .into()
 }
 
-/// Painel do modo de configuração: marcar/desmarcar colunas e mudar a ordem.
+/// Painel do modo de configuração: marcar/desmarcar colunas, mudar a ordem e criar colunas.
 fn view_config_colunas<'a, C: Coluna>(
     cfg: &'a ConfigColunas<C>,
     tabela: Tabela,
     editor: Option<&'a EditorCor>,
+    formula: Option<&'a EditorFormula<C>>,
 ) -> Element<'a, Message> {
     let acao = move |a: AcaoColuna| Message::Colunas(tabela, a);
     let total = cfg.colunas.len();
@@ -3546,7 +4183,7 @@ fn view_config_colunas<'a, C: Coluna>(
     let mut lista = column![].spacing(4);
     for (i, (c, visivel)) in cfg.colunas.iter().enumerate() {
         let (c, visivel) = (*c, *visivel);
-        let mut marcador = checkbox(visivel).label(c.rotulo()).text_size(13);
+        let mut marcador = checkbox(visivel).label(cfg.rotulo(c)).text_size(13);
         if !c.obrigatoria() {
             marcador = marcador.on_toggle(move |v| acao(AcaoColuna::Visivel(i, v)));
         }
@@ -3558,47 +4195,75 @@ fn view_config_colunas<'a, C: Coluna>(
         };
         let estilo_ordem: EstiloTexto = if visivel { text::base } else { text::secondary };
         let aberto = editor.is_some_and(|e| e.i == i);
+        let def = cfg.personalizada(c);
+        let editar: Element<'a, Message> = match def {
+            Some(p) => button(text("✎").size(13))
+                .padding([2, 8])
+                .style(button::secondary)
+                .on_press(Message::Formula(tabela, AcaoFormula::Abrir(Some(p.id))))
+                .into(),
+            None => space().into(),
+        };
+        let linha = row![
+            text(format!("{}.", i + 1)).size(12).width(24).style(estilo_ordem),
+            marcador,
+            if c.obrigatoria() { text(" (fixa)").size(11).style(text::secondary) } else { text("") },
+            space::horizontal(),
+            editar,
+            amostra_cor(cfg.cor_de(c), aberto, Message::CorAbrir(tabela, i)),
+            seta("⤒", (i > 0).then_some(0)),
+            seta("↑", (i > 0).then(|| i - 1)),
+            seta("↓", (i + 1 < total).then_some(i + 1)),
+            seta("⤓", (i + 1 < total).then_some(total - 1)),
+        ]
+        .spacing(4)
+        .align_y(Center);
+        let conteudo: Element<'a, Message> = match def {
+            Some(p) => column![
+                linha,
+                text(format!("= {}", formula::texto(&p.formula))).size(11).style(text::secondary),
+            ]
+            .spacing(2)
+            .into(),
+            None => linha.into(),
+        };
         lista = lista.push(
-            container(
-                row![
-                    text(format!("{}.", i + 1)).size(12).width(24).style(estilo_ordem),
-                    marcador,
-                    if c.obrigatoria() { text(" (fixa)").size(11).style(text::secondary) } else { text("") },
-                    space::horizontal(),
-                    amostra_cor(cfg.cor_de(c), aberto, Message::CorAbrir(tabela, i)),
-                    seta("⤒", (i > 0).then_some(0)),
-                    seta("↑", (i > 0).then(|| i - 1)),
-                    seta("↓", (i + 1 < total).then_some(i + 1)),
-                    seta("⤓", (i + 1 < total).then_some(total - 1)),
-                ]
-                .spacing(4)
-                .align_y(Center),
-            )
-            .padding([3, 6])
-            .style(if visivel { container::rounded_box } else { container::transparent }),
+            container(conteudo)
+                .padding([3, 6])
+                .style(if visivel { container::rounded_box } else { container::transparent }),
         );
         if let Some(e) = editor.filter(|_| aberto) {
             lista = lista.push(view_editor_cor(e, cfg.cor_de(c)));
         }
     }
     let n_vis = cfg.visiveis().count();
+    let corpo: Element<'a, Message> = match formula {
+        Some(f) => scrollable(view_editor_formula(cfg, tabela, f).padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO }))
+            .height(Fill)
+            .into(),
+        None => scrollable(lista.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill).into(),
+    };
     container(
         column![
             text("Configurar colunas").size(15).font(NEGRITO),
             text(format!(
                 "{n_vis} de {total} visíveis. Marque as que quer ver e use as setas para mudar a ordem \
-                 (⤒ topo · ↑ subir · ↓ descer · ⤓ fim). Clique em \"Aa\" para escolher as cores da coluna. \
-                 Salvo automaticamente, só para o seu usuário."
+                 (⤒ topo · ↑ subir · ↓ descer · ⤓ fim). Clique em \"Aa\" para escolher as cores da coluna \
+                 e em \"✎\" para alterar uma coluna criada por você. Salvo automaticamente, só para o seu usuário."
             ))
             .size(12)
             .style(text::secondary),
             row![
                 button(text("Mostrar todas").size(12)).style(button::secondary).on_press(acao(AcaoColuna::MostrarTodas)),
                 button(text("Restaurar padrão").size(12)).style(button::secondary).on_press(acao(AcaoColuna::Padrao)),
+                space::horizontal(),
+                button(text("+ Criar coluna").size(12))
+                    .style(button::primary)
+                    .on_press_maybe(formula.is_none().then_some(Message::Formula(tabela, AcaoFormula::Abrir(None)))),
             ]
             .spacing(8),
             rule::horizontal(1),
-            scrollable(lista.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill),
+            corpo,
         ]
         .spacing(8),
     )
@@ -3607,6 +4272,107 @@ fn view_config_colunas<'a, C: Coluna>(
     .height(Fill)
     .style(container::bordered_box)
     .into()
+}
+
+/// Editor de coluna personalizada: nome, fórmula montada com botões e formato do resultado.
+fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela, e: &'a EditorFormula<C>) -> Column<'a, Message> {
+    let msg = move |a: AcaoFormula| Message::Formula(tabela, a);
+    let botao = |rotulo: String, a: AcaoFormula| button(text(rotulo).size(12)).padding([3, 10]).style(button::secondary).on_press(msg(a));
+    let titulo = match e.id {
+        None => "Nova coluna".to_string(),
+        Some(id) => format!("Alterar a coluna \"{}\"", cfg.personalizadas.iter().find(|p| p.id == id).map_or("", |p| p.nome.as_str())),
+    };
+
+    let mut colunas = row![].spacing(4);
+    for (i, c) in C::numericas().into_iter().enumerate() {
+        colunas = colunas.push(botao(c.rotulo().to_string(), AcaoFormula::Coluna(i)));
+    }
+    let mut operacoes = row![].spacing(4);
+    for o in Operador::TODOS {
+        operacoes = operacoes.push(botao(o.simbolo().to_string(), AcaoFormula::Operador(o)));
+    }
+    let operacoes = operacoes
+        .push(botao("(".into(), AcaoFormula::AbreParentese))
+        .push(botao(")".into(), AcaoFormula::FechaParentese))
+        .push(space::horizontal())
+        .push(
+            button(text("⌫ Apagar").size(12))
+                .padding([3, 10])
+                .style(button::secondary)
+                .on_press_maybe((!e.termos.is_empty()).then(|| msg(AcaoFormula::Apagar))),
+        )
+        .push(
+            button(text("Limpar").size(12))
+                .padding([3, 10])
+                .style(button::secondary)
+                .on_press_maybe((!e.termos.is_empty()).then(|| msg(AcaoFormula::Limpar))),
+        )
+        .align_y(Center);
+
+    let mostrada = if e.termos.is_empty() { "(vazia)".to_string() } else { formula::texto(&e.termos) };
+    let situacao = match formula::validar(&e.termos) {
+        Ok(()) => text("Fórmula completa.").size(11).style(text::success),
+        Err(falta) => text(falta).size(11).style(text::secondary),
+    };
+    let rotulo = |s: &'static str| text(s).size(12).style(text::secondary);
+
+    let excluir: Element<'a, Message> = match e.id {
+        Some(_) => button(text(if e.confirmar_exclusao { "Confirmar exclusão" } else { "Excluir coluna" }).size(12))
+            .padding([4, 12])
+            .style(button::danger)
+            .on_press(msg(AcaoFormula::Excluir))
+            .into(),
+        None => space().into(),
+    };
+    let mut col = column![
+        text(titulo).size(14).font(NEGRITO),
+        rotulo("Nome"),
+        text_input("Ex.: Necessidade", &e.nome).on_input(move |s| msg(AcaoFormula::Nome(s))).size(13).padding([5, 8]),
+        rotulo("Fórmula"),
+        container(text(mostrada).size(14).font(NEGRITO)).padding([8, 10]).width(Fill).style(container::rounded_box),
+        situacao,
+        rotulo("Colunas (clique para pôr na fórmula)"),
+        colunas.wrap().vertical_spacing(4),
+        rotulo("Operações"),
+        operacoes,
+        rotulo("Número"),
+        row![
+            text_input("Ex.: 2 ou 1,5", &e.numero)
+                .on_input(move |s| msg(AcaoFormula::Numero(s)))
+                .on_submit(msg(AcaoFormula::InserirNumero))
+                .size(13)
+                .padding([5, 8])
+                .width(140),
+            button(text("Pôr na fórmula").size(12))
+                .padding([4, 10])
+                .style(button::secondary)
+                .on_press_maybe((!e.numero.trim().is_empty()).then(|| msg(AcaoFormula::InserirNumero))),
+        ]
+        .spacing(6)
+        .align_y(Center),
+        rotulo("Formato do resultado"),
+        pick_list(Formato::TODOS, Some(e.formato), move |f| msg(AcaoFormula::Formato(f))).text_size(13).width(200),
+    ]
+    .spacing(6);
+    if let Some(erro) = &e.erro {
+        col = col.push(text(erro.as_str()).size(12).style(text::danger));
+    }
+    if e.confirmar_exclusao {
+        col = col.push(text("A coluna sai da tabela. Clique de novo para confirmar.").size(12).style(text::warning));
+    }
+    col.push(
+        row![
+            excluir,
+            space::horizontal(),
+            button(text("Cancelar").size(12)).padding([4, 12]).style(button::secondary).on_press(msg(AcaoFormula::Cancelar)),
+            button(text(if e.id.is_some() { "Salvar alterações" } else { "Criar coluna" }).size(12))
+                .padding([4, 14])
+                .style(button::primary)
+                .on_press(msg(AcaoFormula::Salvar)),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
 }
 
 /// Botão "Aa" com as cores da coluna (fundo e texto), que abre o seletor.
@@ -3755,20 +4521,89 @@ fn view_paginacao<'a>(p: Paginacao) -> Element<'a, Message> {
 }
 
 /// Monta uma coluna da tabela de Produtos.
+/// O que as células da tabela de Produtos precisam além do próprio produto.
+#[derive(Clone, Copy)]
+struct CtxProd<'a> {
+    a: &'a Analise,
+    produzido: &'a HashMap<i64, f64>,
+    /// `Some` com os locais juntados.
+    locais: Option<&'a Locais>,
+    cfg: &'a ConfigColunas<ColunaProd>,
+}
+
+impl<'a> CtxProd<'a> {
+    fn produzido(self, p: &Produto) -> f64 {
+        self.produzido.get(&p.codigo).copied().unwrap_or(0.0)
+    }
+
+    /// Com os locais juntados, o estoque é a soma de todos os locais.
+    fn estoque(self, p: &Produto) -> f64 {
+        self.locais.map_or(p.estoque, |l| l.total(p))
+    }
+
+    /// O número de cada coluna, como aparece na tabela, para as fórmulas e a ordenação.
+    fn valor(self, c: ColunaProd, p: &Produto) -> Option<f64> {
+        let a = self.a;
+        Some(match c {
+            ColunaProd::Estoque => self.estoque(p),
+            ColunaProd::EstoqueMinimo => p.estoque_minimo,
+            ColunaProd::PesoLiquido => p.peso_liquido,
+            ColunaProd::PrecoCusto => p.preco_custo,
+            ColunaProd::PrecoVenda => p.preco_venda,
+            ColunaProd::ProgProd => a.programado_de(p.codigo),
+            ColunaProd::ProduzidoParcial => self.produzido(p),
+            ColunaProd::AProduzir => a.programado_de(p.codigo) - self.produzido(p),
+            ColunaProd::Vendas => a.total_vendas(p.codigo),
+            ColunaProd::EstoqueReal => self.estoque(p) + self.produzido(p),
+            ColunaProd::Codigo
+            | ColunaProd::CodigoProprio
+            | ColunaProd::Descricao
+            | ColunaProd::Categoria
+            | ColunaProd::Composicao
+            | ColunaProd::Unidade
+            | ColunaProd::Tags
+            | ColunaProd::Personalizada(_) => return None,
+        })
+    }
+
+    /// Valor da célula para ordenar pela coluna.
+    fn chave(self, c: ColunaProd, p: &Produto) -> Chave {
+        match c {
+            ColunaProd::Codigo => Chave::Numero(Some(p.codigo as f64)),
+            ColunaProd::CodigoProprio => Chave::texto(&p.codigo_proprio),
+            ColunaProd::Descricao => Chave::texto(&p.descricao),
+            ColunaProd::Categoria => Chave::texto(self.a.categoria_de(p.cod_categoria)),
+            ColunaProd::Composicao => Chave::texto(match &self.a.composicoes {
+                None => "",
+                Some(m) if m.contains_key(&p.codigo) => "Sim",
+                Some(_) => "Não",
+            }),
+            ColunaProd::Unidade => Chave::texto(&p.unidade),
+            ColunaProd::Tags => Chave::texto(&p.tags.join(", ")),
+            ColunaProd::Personalizada(_) => Chave::Numero(
+                self.cfg.personalizada(c).and_then(|d| formula::avaliar(&d.formula, |x| self.valor(x, p))),
+            ),
+            _ => Chave::Numero(self.valor(c, p)),
+        }
+    }
+}
+
 fn coluna_produto<'a>(
     c: ColunaProd,
-    cor: CorColuna,
-    a: &'a Analise,
+    ctx: CtxProd<'a>,
     sel: Option<i64>,
-    produzido: &'a HashMap<i64, f64>,
-    locais: Option<&'a Locais>,
     titulo: Element<'a, Message>,
 ) -> table::Column<'a, 'a, &'a Produto, Message> {
+    let CtxProd { a, locais, cfg, .. } = ctx;
+    let cor = cfg.cor_de(c);
     type P<'x> = &'x Produto;
-    let produzido_de = move |p: P<'a>| produzido.get(&p.codigo).copied().unwrap_or(0.0);
-    // Com os locais juntados, o estoque é a soma de todos os locais.
-    let estoque_de = move |p: P<'a>| locais.map_or(p.estoque, |l| l.total(p));
+    let produzido_de = move |p: P<'a>| ctx.produzido(p);
+    let estoque_de = move |p: P<'a>| ctx.estoque(p);
     match c {
+        ColunaProd::Personalizada(_) => {
+            let def = cfg.personalizada(c);
+            col_num_cor(cor, titulo, 2, move |p: P<'a>| celula_formula(def, |x| ctx.valor(x, p)))
+        }
         ColunaProd::Codigo => col_num_cor(cor, titulo, 1, |p: P<'a>| cel(p.codigo.to_string())),
         ColunaProd::CodigoProprio => col_cor(cor, titulo, 2, |p: P<'a>| cel(p.codigo_proprio.as_str())),
         ColunaProd::Descricao => col_cor(cor, titulo, 6, move |p: P<'a>| {
@@ -3791,6 +4626,26 @@ fn coluna_produto<'a>(
         ColunaProd::ProduzidoParcial => col_num_cor(cor, titulo, 2, move |p: P<'a>| match produzido_de(p) {
             v if v > 0.0 => cel(fmt::qtd(v)),
             _ => cel("—").style(text::secondary),
+        }),
+        ColunaProd::ProgProd => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.programado_de(p.codigo) {
+            v if v != 0.0 => cel(fmt::qtd(v)),
+            _ => cel("—").style(text::secondary),
+        }),
+        ColunaProd::AProduzir => col_num_cor(cor, titulo, 2, move |p: P<'a>| {
+            let (prog, feito) = (a.programado_de(p.codigo), produzido_de(p));
+            if prog == 0.0 && feito == 0.0 {
+                return cel("—").style(text::secondary);
+            }
+            // Negativo = produziu mais do que as OPs pedem.
+            let falta = prog - feito;
+            cel(fmt::qtd(falta)).style(if falta < 0.0 { text::danger } else { sem_cor })
+        }),
+        ColunaProd::Vendas => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.vendas {
+            None => cel("—").style(text::secondary),
+            Some(_) => match a.total_vendas(p.codigo) {
+                v if v != 0.0 => cel(fmt::qtd(v)),
+                _ => cel("—").style(text::secondary),
+            },
         }),
         ColunaProd::EstoqueReal => col_num_cor(cor, titulo, 2, move |p: P<'a>| {
             let real = estoque_de(p) + produzido_de(p);
@@ -4032,6 +4887,18 @@ fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, q
         .push(botao_visao("BOM multinível", VisaoComposicao::Bom))
         .push(botao_visao("Soma de materiais", VisaoComposicao::SomaMateriais))
         .push(botao_visao("Custeio multinível", VisaoComposicao::Custeio));
+    // O descritivo de vendas não depende da composição: abre para qualquer item.
+    let vendas = a.vendas_de(p.codigo);
+    let na_visao_vendas = visao == VisaoComposicao::Vendas;
+    titulo = titulo.push(
+        button(text(format!("Vendas ({})", vendas.len())).size(12))
+            .style(if na_visao_vendas { button::primary } else { button::secondary })
+            .on_press_maybe(a.vendas.is_some().then_some(Message::VisaoComposicao(if na_visao_vendas {
+                VisaoComposicao::Direta
+            } else {
+                VisaoComposicao::Vendas
+            }))),
+    );
     if necessarios.contains(&p.codigo) {
         titulo = titulo.push(
             button(text("Ver necessidade deste item").size(12))
@@ -4042,6 +4909,7 @@ fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, q
     let titulo = titulo.push(button(text("Fechar").size(12)).on_press(Message::FecharProduto).style(button::secondary));
 
     let corpo: Element<'a, Message> = match (visao, estrutura, itens) {
+        (VisaoComposicao::Vendas, _, _) => view_vendas(p, vendas),
         (VisaoComposicao::Bom, Some(e), _) => view_bom(e),
         (VisaoComposicao::SomaMateriais, Some(e), _) => view_soma_materiais(e),
         (VisaoComposicao::Custeio, Some(e), _) => view_custeio(e),
@@ -4075,6 +4943,32 @@ fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, q
     container(column![titulo, corpo].spacing(8)).padding(12).style(container::bordered_box).height(Fill).into()
 }
 
+/// Descritivo de vendas do item: cada pedido de venda em orçamento (PV) e a quantidade.
+fn view_vendas<'a>(p: &'a Produto, vendas: &'a [ItemVenda]) -> Element<'a, Message> {
+    if vendas.is_empty() {
+        return text("Nenhum pedido de venda em orçamento com este item.").size(13).style(text::secondary).into();
+    }
+    type V<'x> = &'x ItemVenda;
+    let total: f64 = vendas.iter().map(|v| v.quant).sum();
+    let colunas = vec![
+        table::column(cab("PV"), |v: V<'a>| cel(format!("PV {}", v.pv)).font(NEGRITO)).width(FillPortion(1)),
+        table::column(cab("Cliente"), |v: V<'a>| cel(v.cliente.as_str())).width(FillPortion(5)),
+        table::column(cab("Vendedor"), |v: V<'a>| cel(v.vendedor.as_str())).width(FillPortion(2)),
+        table::column(cab("Data"), |v: V<'a>| cel(fmt::data(&v.dt_venda))).width(FillPortion(1)),
+        table::column(cab("Entrega"), |v: V<'a>| cel(fmt::data(&v.dt_entrega))).width(FillPortion(1)),
+        col_num("Quantidade", 2, |v: V<'a>| cel(fmt::qtd(v.quant)).font(NEGRITO)),
+    ];
+    let rodape = row![
+        text(format!("{} pedidos de venda em orçamento", vendas.len())).size(12).style(text::secondary),
+        space::horizontal(),
+        text(format!("Total: {} {}", fmt::qtd(total), p.unidade)).size(13).font(NEGRITO),
+    ]
+    .padding([0, 8]);
+    column![rolagem(table::table(colunas, vendas).padding_x(8).padding_y(3).width(Fill)).height(Fill), rodape]
+        .spacing(6)
+        .into()
+}
+
 fn celula_saldo<'a>(saldo: f64) -> iced::widget::Text<'a> {
     let e: EstiloTexto = if saldo < 0.0 { text::danger } else { text::success };
     cel(fmt::qtd(saldo)).style(e)
@@ -4098,13 +4992,18 @@ fn celula_estoque_locais<'a>(locais: Option<&'a Locais>, codigo: i64, producao: 
 /// Monta uma coluna da tabela de Necessidades.
 fn coluna_necessidade<'a>(
     c: ColunaNec,
-    cor: CorColuna,
     sel: Option<i64>,
     locais: Option<&'a Locais>,
+    cfg: &'a ConfigColunas<ColunaNec>,
     cabecalho: Element<'a, Message>,
 ) -> table::Column<'a, 'a, &'a Necessidade, Message> {
+    let cor = cfg.cor_de(c);
     type N<'x> = &'x Necessidade;
     match c {
+        ColunaNec::Personalizada(_) => {
+            let def = cfg.personalizada(c);
+            col_num_cor(cor, cabecalho, 2, move |n: N<'a>| celula_formula(def, |x| valor_necessidade(x, n)))
+        }
         ColunaNec::Material => col_cor(cor, cabecalho, 6, move |n: N<'a>| {
             button(text(n.descricao.as_str()).size(13))
                 .padding([1, 4])
@@ -4164,6 +5063,100 @@ fn coluna_necessidade<'a>(
                 r.wrap().vertical_spacing(4).into()
             }
         }),
+    }
+}
+
+/// O número de cada coluna da aba Necessidades, como aparece na tabela, para as fórmulas.
+fn valor_necessidade(c: ColunaNec, n: &Necessidade) -> Option<f64> {
+    Some(match c {
+        ColunaNec::Necessidade => n.necessidade,
+        ColunaNec::Estoque => n.estoque,
+        ColunaNec::EstoqueMinimo => n.estoque_minimo,
+        ColunaNec::Saldo => n.saldo(),
+        ColunaNec::Falta => n.falta(),
+        ColunaNec::ComprarComMinimo => n.comprar_com_minimo(),
+        ColunaNec::CustoUnit => n.custo_unit,
+        ColunaNec::CustoNecessidade => n.custo_necessidade(),
+        ColunaNec::CustoFalta => n.custo_falta(),
+        ColunaNec::NumOps => n.ops.len() as f64,
+        ColunaNec::NumProdutos => n.produtos.len() as f64,
+        ColunaNec::NecessidadeSimulacao => n.simulada,
+        ColunaNec::SaldoAposSimulacao => n.saldo_apos_simulacao(),
+        ColunaNec::SaldoAposOpsESimulacao => n.saldo_apos_ops_e_simulacao(),
+        ColunaNec::ConsumoParcial => n.consumo_parcial,
+        ColunaNec::EstoqueFisicoReal => n.estoque_fisico_real(),
+        ColunaNec::Material
+        | ColunaNec::Codigo
+        | ColunaNec::CodigoProprio
+        | ColunaNec::Categoria
+        | ColunaNec::Unidade
+        | ColunaNec::ControlaEstoque
+        | ColunaNec::ListaOps
+        | ColunaNec::Tags
+        | ColunaNec::Personalizada(_) => return None,
+    })
+}
+
+/// Ordena as linhas pela chave de cada uma (calculada uma vez só por linha). A ordenação
+/// é estável: linhas com o mesmo valor ficam na ordem em que estavam.
+fn ordenar_por_coluna<T>(linhas: Vec<T>, direcao: ordenacao::Direcao, chave: impl Fn(&T) -> Chave) -> Vec<T> {
+    let mut com_chave: Vec<(Chave, T)> = linhas.into_iter().map(|l| (chave(&l), l)).collect();
+    com_chave.sort_by(|(x, _), (y, _)| ordenacao::comparar(x, y, direcao));
+    com_chave.into_iter().map(|(_, l)| l).collect()
+}
+
+/// Cabeçalho que ordena a tabela ao ser clicado, com a seta da ordem em uso.
+fn cab_ordenavel<'a>(
+    rotulo: &'a str,
+    cor: CorColuna,
+    direcao: Option<ordenacao::Direcao>,
+    ao_clicar: Message,
+) -> Element<'a, Message> {
+    let texto = match direcao {
+        Some(d) => format!("{rotulo} {}", d.seta()),
+        None => rotulo.to_string(),
+    };
+    button(text(texto).size(12).font(NEGRITO))
+        .padding(0)
+        .style(move |theme: &Theme, status| {
+            let p = theme.extended_palette();
+            let mut s = button::text(theme, status);
+            // Mantém a cor de texto escolhida para a coluna; só realça ao passar o mouse.
+            s.text_color = match status {
+                button::Status::Hovered | button::Status::Pressed => p.primary.base.color,
+                _ => cor.texto.map_or(p.background.base.text, iced::Color::from),
+            };
+            s
+        })
+        .on_press(ao_clicar)
+        .into()
+}
+
+/// Valor da célula da aba Necessidades para ordenar pela coluna.
+fn chave_necessidade(c: ColunaNec, n: &Necessidade, cfg: &ConfigColunas<ColunaNec>) -> Chave {
+    match c {
+        ColunaNec::Material => Chave::texto(&n.descricao),
+        ColunaNec::Codigo => Chave::Numero(Some(n.cod_insumo as f64)),
+        ColunaNec::CodigoProprio => Chave::texto(&n.codigo_proprio),
+        ColunaNec::Categoria => Chave::texto(&n.categoria),
+        ColunaNec::Unidade => Chave::texto(&n.unidade),
+        ColunaNec::ControlaEstoque => Chave::texto(if n.controla_estoque { "Sim" } else { "Não" }),
+        // Pela primeira OP da lista (a de menor número).
+        ColunaNec::ListaOps => Chave::Numero(n.ops.iter().min().map(|&o| o as f64)),
+        ColunaNec::Tags => Chave::texto(&n.tags.join(", ")),
+        ColunaNec::Personalizada(_) => {
+            Chave::Numero(cfg.personalizada(c).and_then(|d| formula::avaliar(&d.formula, |x| valor_necessidade(x, n))))
+        }
+        _ => Chave::Numero(valor_necessidade(c, n)),
+    }
+}
+
+/// Célula de uma coluna personalizada: o resultado da fórmula, ou "—" se não der para calcular
+/// (divisão por zero, por exemplo). Negativo fica em vermelho.
+fn celula_formula<'a, C: Coluna>(def: Option<&ColunaPersonalizada<C>>, valor: impl Fn(C) -> Option<f64>) -> iced::widget::Text<'a> {
+    match def.and_then(|d| Some((d.formato, formula::avaliar(&d.formula, valor)?))) {
+        Some((f, v)) => cel(f.formatar(v)).style(if v < 0.0 { text::danger } else { sem_cor }),
+        None => cel("—").style(text::secondary),
     }
 }
 

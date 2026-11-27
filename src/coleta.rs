@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    api::Servidor,
+    api::{ErroHttp, Servidor},
     calculo::{self, Resultado},
-    modelo::{self, ItemComposicao, Op, Produto},
+    modelo::{self, ItemComposicao, ItemVenda, Op, Produto},
     relatorio::{self, Totais},
 };
 
@@ -27,6 +27,8 @@ pub struct DadosBrutos {
     /// Relatório `composicoes`. `None` = ainda não coletado.
     pub composicoes: Option<Vec<Value>>,
     pub categorias: Vec<Value>,
+    /// Pedidos de venda em orçamento. `None` = o servidor ainda não guarda vendas.
+    pub vendas: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,12 @@ pub fn carregar(srv: &Servidor) -> Result<Option<DadosBrutos>> {
         produtos: srv.get("/api/dados/egestor/produtos")?,
         composicoes: Some(srv.get("/api/dados/egestor/composicoes")?),
         categorias: srv.get("/api/dados/egestor/categorias")?,
+        vendas: match srv.get("/api/dados/egestor/vendas") {
+            Ok(v) => Some(v),
+            // Servidor de antes das vendas: o resto funciona igual.
+            Err(e) if e.downcast_ref::<ErroHttp>().is_some_and(|h| h.status == 404) => None,
+            Err(e) => return Err(e),
+        },
     }))
 }
 
@@ -86,6 +94,10 @@ pub struct Analise {
     /// Composição cadastrada de cada produto. `None` = ainda não coletada (cache antigo).
     pub composicoes: Option<HashMap<i64, Vec<ItemComposicao>>>,
     pub categorias: HashMap<i64, String>,
+    /// Pedidos de venda em orçamento de cada produto. `None` = o servidor não tem vendas.
+    pub vendas: Option<HashMap<i64, Vec<ItemVenda>>>,
+    /// Quantidade programada de cada produto nas OPs em aberto.
+    pub programado: HashMap<i64, f64>,
     pub res: Resultado,
     pub tot: Totais,
 }
@@ -104,7 +116,24 @@ impl Analise {
             .iter()
             .filter_map(|c| Some((c["codigo"].as_i64()?, modelo::texto(&c["nome"]))))
             .collect();
-        Self { gerado_em: d.gerado_em.clone(), ops, produtos, composicoes, categorias, res, tot }
+        let vendas = d.vendas.as_deref().map(modelo::vendas_por_produto);
+        let programado = modelo::programado_por_produto(&ops);
+        Self { gerado_em: d.gerado_em.clone(), ops, produtos, composicoes, categorias, vendas, programado, res, tot }
+    }
+
+    /// Quantidade programada do produto nas OPs em aberto (0 se não estiver em nenhuma).
+    pub fn programado_de(&self, cod_produto: i64) -> f64 {
+        self.programado.get(&cod_produto).copied().unwrap_or(0.0)
+    }
+
+    /// Pedidos de venda em orçamento do produto (vazio se não houver).
+    pub fn vendas_de(&self, cod_produto: i64) -> &[ItemVenda] {
+        self.vendas.as_ref().and_then(|m| m.get(&cod_produto)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Soma das quantidades do produto nos pedidos de venda em orçamento.
+    pub fn total_vendas(&self, cod_produto: i64) -> f64 {
+        self.vendas_de(cod_produto).iter().map(|i| i.quant).sum()
     }
 
     /// Nome da categoria de um produto do cadastro.
