@@ -2,6 +2,8 @@
 //! tem na descrição "(local: X)", onde X é o código próprio do item de produção,
 //! ex.: "0144 - EMBALAGEM SUPORTE SM 20X50 1099P - (almoxarifado: 6100116)"
 //! (às vezes sem os dois-pontos: "(almoxarifado 3000025)").
+//! A marca também pode estar numa palavra-chave (tag) da cópia, ex.: o item 2101921
+//! "KIT PINO PLASTICO P/ PULSEIRA" tem a tag "(Transformacao: 2100394)".
 //! O item de produção é o que não tem essa marca.
 
 use std::collections::{HashMap, HashSet};
@@ -45,13 +47,22 @@ fn marcas(descricao: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// "almoxarifado" → "Almoxarifado".
+/// Nome de local aceito numa palavra-chave (com ou sem acento, maiúsculas ou não).
+fn local_de_tag(nome: &str) -> bool {
+    let nome = nome.to_lowercase();
+    ["almoxarifado", "transformacao", "transformação"].contains(&nome.as_str())
+}
+
+/// "almoxarifado" → "Almoxarifado"; "transformacao" → "Transformação".
 fn nome_do_local(s: &str) -> String {
+    if s.eq_ignore_ascii_case("transformacao") || s.to_lowercase() == "transformação" {
+        return "Transformação".into();
+    }
     let mut c = s.chars();
     c.next().map(|p| p.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
 }
 
-/// Junta as cópias aos itens de produção. Só conta a marca cujo código é o código
+/// Junta as cópias aos itens de produção (marca na descrição ou numa palavra-chave). Só conta a marca cujo código é o código
 /// próprio de outro produto (ex.: "(INJETORA: 7)" na mão de obra não é local).
 pub fn agrupar(produtos: &HashMap<i64, Produto>) -> Locais {
     let por_codigo_proprio: HashMap<&str, i64> = produtos
@@ -63,7 +74,10 @@ pub fn agrupar(produtos: &HashMap<i64, Produto>) -> Locais {
     let mut copias: Vec<&Produto> = produtos.values().collect();
     copias.sort_by_key(|p| p.codigo);
     for p in copias {
-        let alvo = marcas(&p.descricao).find_map(|(nome, cod)| {
+        // Primeiro a descrição, depois as palavras-chave. Nas palavras-chave só valem os locais
+        // conhecidos: há outras no mesmo formato que não são local, ex.: "(Cod: 2001110)".
+        let nas_tags = p.tags.iter().flat_map(|t| marcas(t)).filter(|(nome, _)| local_de_tag(nome));
+        let alvo = marcas(&p.descricao).chain(nas_tags).find_map(|(nome, cod)| {
             let alvo = *por_codigo_proprio.get(cod)?;
             (alvo != p.codigo).then_some((nome, alvo))
         });
@@ -97,6 +111,11 @@ impl Locais {
 
     pub fn codigos_de(&self, codigo: i64) -> impl Iterator<Item = i64> + '_ {
         std::iter::once(codigo).chain(self.outros.get(&codigo).into_iter().flatten().map(|x| x.codigo))
+    }
+
+    /// Soma de um valor por código (vendas, OPs...) do item e de todas as cópias dele.
+    pub fn somar(&self, codigo: i64, valor: impl Fn(i64) -> f64) -> f64 {
+        self.codigos_de(codigo).map(valor).sum()
     }
 
     /// Estoque guardado nos outros locais do item (0 se não tiver cópias).
@@ -199,6 +218,30 @@ mod testes {
         assert_eq!(l.total(&produtos[&116]), 3114.0);
         assert_eq!(l.total(&produtos[&84]), 5.0, "injetora não é local de outro produto");
         assert_eq!(l.codigos(&produtos[&10]).collect::<Vec<_>>(), [10, 11]);
+    }
+
+    #[test]
+    fn junta_a_transformacao_pela_palavra_chave() {
+        let mut kit = produto(1921, "2101921", "KIT PINO PLASTICO P/ PULSEIRA", 5.0);
+        kit.tags = ["LIBEWA", "IND.", "(Transformacao: 2100394)"].map(String::from).to_vec();
+        // Palavra-chave no mesmo formato, mas que não é local: não junta.
+        let mut outro = produto(724, "2000724", "TAMPA", 1.0);
+        outro.tags = vec!["(Cod: 2001110)".into()];
+        let lista = [
+            produto(394, "2100394", "CONJ. PINO PLASTICO P/ PULSEIRA *", 10.0),
+            kit,
+            outro,
+            produto(1110, "2001110", "TAMPA NOVA", 1.0),
+        ];
+        let produtos: HashMap<i64, Produto> = lista.into_iter().map(|p| (p.codigo, p)).collect();
+        let l = agrupar(&produtos);
+        assert_eq!(l.copias, HashSet::from([1921]), "o filho some, o pai fica; \"(Cod: ...)\" não é local");
+        assert_eq!(l.outros[&394], [Local { nome: "Transformação".into(), codigo: 1921, estoque: 5.0 }]);
+        assert_eq!(l.total(&produtos[&394]), 15.0);
+        // Vendas só no filho e OP só no pai: no pai juntado, os dois.
+        let vendas = HashMap::from([(1921, 300_000.0)]);
+        assert_eq!(l.somar(394, |c| vendas.get(&c).copied().unwrap_or(0.0)), 300_000.0);
+        assert_eq!(l.somar(7, |_| 2.0), 2.0, "item sem cópias: só ele");
     }
 
     fn necessidade(p: &Produto, necessidade: f64, op: i64) -> Necessidade {

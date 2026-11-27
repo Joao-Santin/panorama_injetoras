@@ -3156,13 +3156,13 @@ impl App {
             Tabela::Necessidades => col.push(column![
                 campo_filtro("Ordenar", pick_list(OrdemNec::TODAS, Some(self.ordem_nec), Message::OrdemNec).text_size(13).width(Fill)),
                 toggler(self.so_faltas).label("Somente com falta").on_toggle(Message::SoFaltas),
-                toggler(self.juntar_locais_nec).label("Juntar locais (almoxarifado...)").on_toggle(Message::JuntarLocaisNec),
+                toggler(self.juntar_locais_nec).label("Juntar locais (almoxarifado, transformação...)").on_toggle(Message::JuntarLocaisNec),
             ]
             .spacing(10)),
             Tabela::Produtos => col.push(column![
                 toggler(self.so_usados).label("Somente itens usados nas OPs em aberto").on_toggle(Message::SoUsados),
                 toggler(self.so_negativos).label("Somente com estoque negativo").on_toggle(Message::SoNegativos),
-                toggler(self.juntar_locais).label("Juntar locais (almoxarifado...)").on_toggle(Message::JuntarLocais),
+                toggler(self.juntar_locais).label("Juntar locais (almoxarifado, transformação...)").on_toggle(Message::JuntarLocais),
             ]
             .spacing(10)),
         };
@@ -4126,7 +4126,7 @@ impl App {
                     VisaoComposicao::Bom | VisaoComposicao::SomaMateriais | VisaoComposicao::Custeio => (1, 2),
                 };
                 tela = tela.push(container(tabela).height(FillPortion(lista)));
-                tela = tela.push(container(view_composicao(a, p, self.visao_composicao, &self.qtd_pecas)).height(FillPortion(banner)));
+                tela = tela.push(container(view_composicao(a, p, self.locais_juntados(), self.visao_composicao, &self.qtd_pecas)).height(FillPortion(banner)));
             }
             None => {
                 tela = tela.push(container(tabela).height(Fill));
@@ -4532,8 +4532,25 @@ struct CtxProd<'a> {
 }
 
 impl<'a> CtxProd<'a> {
+    /// Com os locais juntados, as quantidades da linha somam o item e todas as cópias
+    /// (almoxarifado, transformação...): ex.: a OP é do pai e a venda é do filho.
+    fn somar(self, p: &Produto, valor: impl Fn(i64) -> f64) -> f64 {
+        match self.locais {
+            Some(l) => l.somar(p.codigo, valor),
+            None => valor(p.codigo),
+        }
+    }
+
     fn produzido(self, p: &Produto) -> f64 {
-        self.produzido.get(&p.codigo).copied().unwrap_or(0.0)
+        self.somar(p, |c| self.produzido.get(&c).copied().unwrap_or(0.0))
+    }
+
+    fn programado(self, p: &Produto) -> f64 {
+        self.somar(p, |c| self.a.programado_de(c))
+    }
+
+    fn vendas(self, p: &Produto) -> f64 {
+        self.somar(p, |c| self.a.total_vendas(c))
     }
 
     /// Com os locais juntados, o estoque é a soma de todos os locais.
@@ -4543,17 +4560,16 @@ impl<'a> CtxProd<'a> {
 
     /// O número de cada coluna, como aparece na tabela, para as fórmulas e a ordenação.
     fn valor(self, c: ColunaProd, p: &Produto) -> Option<f64> {
-        let a = self.a;
         Some(match c {
             ColunaProd::Estoque => self.estoque(p),
             ColunaProd::EstoqueMinimo => p.estoque_minimo,
             ColunaProd::PesoLiquido => p.peso_liquido,
             ColunaProd::PrecoCusto => p.preco_custo,
             ColunaProd::PrecoVenda => p.preco_venda,
-            ColunaProd::ProgProd => a.programado_de(p.codigo),
+            ColunaProd::ProgProd => self.programado(p),
             ColunaProd::ProduzidoParcial => self.produzido(p),
-            ColunaProd::AProduzir => a.programado_de(p.codigo) - self.produzido(p),
-            ColunaProd::Vendas => a.total_vendas(p.codigo),
+            ColunaProd::AProduzir => self.programado(p) - self.produzido(p),
+            ColunaProd::Vendas => self.vendas(p),
             ColunaProd::EstoqueReal => self.estoque(p) + self.produzido(p),
             ColunaProd::Codigo
             | ColunaProd::CodigoProprio
@@ -4627,12 +4643,12 @@ fn coluna_produto<'a>(
             v if v > 0.0 => cel(fmt::qtd(v)),
             _ => cel("—").style(text::secondary),
         }),
-        ColunaProd::ProgProd => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.programado_de(p.codigo) {
+        ColunaProd::ProgProd => col_num_cor(cor, titulo, 2, move |p: P<'a>| match ctx.programado(p) {
             v if v != 0.0 => cel(fmt::qtd(v)),
             _ => cel("—").style(text::secondary),
         }),
         ColunaProd::AProduzir => col_num_cor(cor, titulo, 2, move |p: P<'a>| {
-            let (prog, feito) = (a.programado_de(p.codigo), produzido_de(p));
+            let (prog, feito) = (ctx.programado(p), produzido_de(p));
             if prog == 0.0 && feito == 0.0 {
                 return cel("—").style(text::secondary);
             }
@@ -4642,7 +4658,7 @@ fn coluna_produto<'a>(
         }),
         ColunaProd::Vendas => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.vendas {
             None => cel("—").style(text::secondary),
-            Some(_) => match a.total_vendas(p.codigo) {
+            Some(_) => match ctx.vendas(p) {
                 v if v != 0.0 => cel(fmt::qtd(v)),
                 _ => cel("—").style(text::secondary),
             },
@@ -4840,7 +4856,13 @@ fn view_custeio<'a>(e: Estrutura<'a>) -> Element<'a, Message> {
 }
 
 /// Banner inferior da aba Produtos: composição cadastrada do item selecionado.
-fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, qtd_pecas: &'a str) -> Element<'a, Message> {
+fn view_composicao<'a>(
+    a: &'a Analise,
+    p: &'a Produto,
+    locais: Option<&'a Locais>,
+    visao: VisaoComposicao,
+    qtd_pecas: &'a str,
+) -> Element<'a, Message> {
     let necessarios: HashSet<i64> = a.res.necessidades.iter().map(|n| n.cod_insumo).collect();
     let itens = a.composicoes.as_ref().and_then(|m| m.get(&p.codigo));
     let qtd = fmt::ler_qtd(qtd_pecas);
@@ -4888,7 +4910,17 @@ fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, q
         .push(botao_visao("Soma de materiais", VisaoComposicao::SomaMateriais))
         .push(botao_visao("Custeio multinível", VisaoComposicao::Custeio));
     // O descritivo de vendas não depende da composição: abre para qualquer item.
-    let vendas = a.vendas_de(p.codigo);
+    // Com os locais juntados, também os pedidos das cópias (ex.: a venda é do filho da transformação).
+    let codigos: Vec<i64> = locais.map_or_else(|| vec![p.codigo], |l| l.codigos(p).collect());
+    let juntado = codigos.len() > 1;
+    let mut vendas: Vec<(&'a str, &'a ItemVenda)> = codigos
+        .iter()
+        .flat_map(|&c| {
+            let cod = a.produtos.get(&c).map_or("", |x| x.codigo_proprio.as_str());
+            a.vendas_de(c).iter().map(move |v| (cod, v))
+        })
+        .collect();
+    vendas.sort_by_key(|(_, v)| v.pv);
     let na_visao_vendas = visao == VisaoComposicao::Vendas;
     titulo = titulo.push(
         button(text(format!("Vendas ({})", vendas.len())).size(12))
@@ -4909,7 +4941,7 @@ fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, q
     let titulo = titulo.push(button(text("Fechar").size(12)).on_press(Message::FecharProduto).style(button::secondary));
 
     let corpo: Element<'a, Message> = match (visao, estrutura, itens) {
-        (VisaoComposicao::Vendas, _, _) => view_vendas(p, vendas),
+        (VisaoComposicao::Vendas, _, _) => view_vendas(p, vendas, juntado),
         (VisaoComposicao::Bom, Some(e), _) => view_bom(e),
         (VisaoComposicao::SomaMateriais, Some(e), _) => view_soma_materiais(e),
         (VisaoComposicao::Custeio, Some(e), _) => view_custeio(e),
@@ -4943,23 +4975,28 @@ fn view_composicao<'a>(a: &'a Analise, p: &'a Produto, visao: VisaoComposicao, q
     container(column![titulo, corpo].spacing(8)).padding(12).style(container::bordered_box).height(Fill).into()
 }
 
-/// Descritivo de vendas do item: cada pedido de venda em orçamento (PV) e a quantidade.
-fn view_vendas<'a>(p: &'a Produto, vendas: &'a [ItemVenda]) -> Element<'a, Message> {
+/// Descritivo dos pedidos de venda em orçamento do item. `vendas` traz o código próprio de
+/// cada linha; `juntado` = linhas de mais de um código (locais juntados), e aí mostra qual é.
+fn view_vendas<'a>(p: &'a Produto, vendas: Vec<(&'a str, &'a ItemVenda)>, juntado: bool) -> Element<'a, Message> {
     if vendas.is_empty() {
         return text("Nenhum pedido de venda em orçamento com este item.").size(13).style(text::secondary).into();
     }
-    type V<'x> = &'x ItemVenda;
-    let total: f64 = vendas.iter().map(|v| v.quant).sum();
-    let colunas = vec![
-        table::column(cab("PV"), |v: V<'a>| cel(format!("PV {}", v.pv)).font(NEGRITO)).width(FillPortion(1)),
-        table::column(cab("Cliente"), |v: V<'a>| cel(v.cliente.as_str())).width(FillPortion(5)),
-        table::column(cab("Vendedor"), |v: V<'a>| cel(v.vendedor.as_str())).width(FillPortion(2)),
-        table::column(cab("Data"), |v: V<'a>| cel(fmt::data(&v.dt_venda))).width(FillPortion(1)),
-        table::column(cab("Entrega"), |v: V<'a>| cel(fmt::data(&v.dt_entrega))).width(FillPortion(1)),
-        col_num("Quantidade", 2, |v: V<'a>| cel(fmt::qtd(v.quant)).font(NEGRITO)),
-    ];
+    type V<'x> = (&'x str, &'x ItemVenda);
+    let total: f64 = vendas.iter().map(|(_, v)| v.quant).sum();
+    let n = vendas.len();
+    let mut colunas = vec![table::column(cab("PV"), |(_, v): V<'a>| cel(format!("PV {}", v.pv)).font(NEGRITO)).width(FillPortion(1))];
+    if juntado {
+        colunas.push(table::column(cab("Cód. próprio"), |(cod, _): V<'a>| cel(cod)).width(FillPortion(1)));
+    }
+    colunas.extend([
+        table::column(cab("Cliente"), |(_, v): V<'a>| cel(v.cliente.as_str())).width(FillPortion(5)),
+        table::column(cab("Vendedor"), |(_, v): V<'a>| cel(v.vendedor.as_str())).width(FillPortion(2)),
+        table::column(cab("Data"), |(_, v): V<'a>| cel(fmt::data(&v.dt_venda))).width(FillPortion(1)),
+        table::column(cab("Entrega"), |(_, v): V<'a>| cel(fmt::data(&v.dt_entrega))).width(FillPortion(1)),
+        col_num("Quantidade", 2, |(_, v): V<'a>| cel(fmt::qtd(v.quant)).font(NEGRITO)),
+    ]);
     let rodape = row![
-        text(format!("{} pedidos de venda em orçamento", vendas.len())).size(12).style(text::secondary),
+        text(format!("{n} pedidos de venda em orçamento")).size(12).style(text::secondary),
         space::horizontal(),
         text(format!("Total: {} {}", fmt::qtd(total), p.unidade)).size(13).font(NEGRITO),
     ]
