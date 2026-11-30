@@ -307,6 +307,7 @@ mod testes {
             composicoes: Some(composicoes),
             categorias: vec![json!({"codigo": 14, "nome": "Mão-de-Obra"}), json!({"codigo": 13, "nome": "Compras"})],
             vendas: None,
+            vendas_concluidas: None,
         })
     }
 

@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::{
     api::{ErroHttp, Servidor},
     calculo::{self, Resultado},
-    modelo::{self, ItemComposicao, ItemVenda, Op, Produto},
+    modelo::{self, ItemComposicao, ItemVenda, Op, Produto, VendaConcluida},
     relatorio::{self, Totais},
 };
 
@@ -29,6 +29,8 @@ pub struct DadosBrutos {
     pub categorias: Vec<Value>,
     /// Pedidos de venda em orçamento. `None` = o servidor ainda não guarda vendas.
     pub vendas: Option<Vec<Value>>,
+    /// Pedidos de venda concluídos. `None` = o servidor ainda não guarda vendas concluídas.
+    pub vendas_concluidas: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,13 +72,18 @@ pub fn carregar(srv: &Servidor) -> Result<Option<DadosBrutos>> {
         produtos: srv.get("/api/dados/egestor/produtos")?,
         composicoes: Some(srv.get("/api/dados/egestor/composicoes")?),
         categorias: srv.get("/api/dados/egestor/categorias")?,
-        vendas: match srv.get("/api/dados/egestor/vendas") {
-            Ok(v) => Some(v),
-            // Servidor de antes das vendas: o resto funciona igual.
-            Err(e) if e.downcast_ref::<ErroHttp>().is_some_and(|h| h.status == 404) => None,
-            Err(e) => return Err(e),
-        },
+        vendas: opcional(srv.get("/api/dados/egestor/vendas"))?,
+        vendas_concluidas: opcional(srv.get("/api/dados/egestor/vendas_concluidas"))?,
     }))
+}
+
+/// Recurso que um servidor mais antigo não tem (404) vira `None`: o resto funciona igual.
+fn opcional<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.downcast_ref::<ErroHttp>().is_some_and(|h| h.status == 404) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Pede ao servidor para buscar de novo no eGestor (`"egestor"`) ou no Trello
@@ -96,6 +103,8 @@ pub struct Analise {
     pub categorias: HashMap<i64, String>,
     /// Pedidos de venda em orçamento de cada produto. `None` = o servidor não tem vendas.
     pub vendas: Option<HashMap<i64, Vec<ItemVenda>>>,
+    /// Pedidos de venda concluídos. `None` = o servidor não tem vendas concluídas.
+    pub vendas_concluidas: Option<Vec<VendaConcluida>>,
     /// Quantidade programada de cada produto nas OPs em aberto.
     pub programado: HashMap<i64, f64>,
     pub res: Resultado,
@@ -117,8 +126,21 @@ impl Analise {
             .filter_map(|c| Some((c["codigo"].as_i64()?, modelo::texto(&c["nome"]))))
             .collect();
         let vendas = d.vendas.as_deref().map(modelo::vendas_por_produto);
+        let vendas_concluidas =
+            d.vendas_concluidas.as_deref().map(|v| v.iter().filter_map(VendaConcluida::from_json).collect());
         let programado = modelo::programado_por_produto(&ops);
-        Self { gerado_em: d.gerado_em.clone(), ops, produtos, composicoes, categorias, vendas, programado, res, tot }
+        Self {
+            gerado_em: d.gerado_em.clone(),
+            ops,
+            produtos,
+            composicoes,
+            categorias,
+            vendas,
+            vendas_concluidas,
+            programado,
+            res,
+            tot,
+        }
     }
 
     /// Quantidade programada do produto nas OPs em aberto (0 se não estiver em nenhuma).

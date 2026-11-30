@@ -23,6 +23,9 @@ pub struct Necessidade {
     pub simulada: f64,
     /// Já consumido pelos lançamentos parciais das OPs em aberto. Fica em 0 no levantamento real.
     pub consumo_parcial: f64,
+    /// Consumo do item nas vendas concluídas do período escolhido, contando as
+    /// composições de quem o usa (ver `consumo.rs`). Preenchido pela interface.
+    pub venda_periodo: f64,
     pub estoque: f64,
     pub estoque_minimo: f64,
     pub controla_estoque: bool,
@@ -305,6 +308,7 @@ pub fn calcular(ops: &[Op], produtos: &HashMap<i64, Produto>) -> Resultado {
                     necessidade: 0.0,
                     simulada: 0.0,
                     consumo_parcial: 0.0,
+                    venda_periodo: 0.0,
                     estoque: cad.map(|p| p.estoque).unwrap_or(0.0),
                     estoque_minimo: cad.map(|p| p.estoque_minimo).unwrap_or(0.0),
                     controla_estoque: cad.map(|p| p.controlar_estoque).unwrap_or(false),

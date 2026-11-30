@@ -23,9 +23,11 @@
 
 mod api;
 mod calculo;
+mod calendario;
 mod coleta;
 mod colunas;
 mod config;
+mod consumo;
 mod conta;
 mod estrutura;
 mod filtro;

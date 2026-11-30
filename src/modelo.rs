@@ -248,6 +248,40 @@ pub struct ItemVenda {
     pub quant: f64,
 }
 
+/// Um pedido de venda concluído (situação "Venda"), só com o que o consumo por
+/// período precisa. As linhas do mesmo produto já vêm somadas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendaConcluida {
+    pub pv: i64,
+    /// `None` = data ausente ou inválida (a venda não entra em nenhum período).
+    pub dt_venda: Option<chrono::NaiveDate>,
+    /// (código do produto, quantidade). Só os itens do tipo produto.
+    pub itens: Vec<(i64, f64)>,
+}
+
+impl VendaConcluida {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let mut itens: Vec<(i64, f64)> = Vec::new();
+        for p in v["produtos"].as_array().into_iter().flatten() {
+            if !matches!(p["tipo"].as_str(), None | Some("produto")) {
+                continue;
+            }
+            let Some(cod) = inteiro(&p["codProduto"]) else { continue };
+            let quant = num(&p["quant"]);
+            match itens.iter_mut().find(|(c, _)| *c == cod) {
+                Some((_, q)) => *q += quant,
+                None => itens.push((cod, quant)),
+            }
+        }
+        itens.retain(|(_, q)| *q != 0.0);
+        Some(Self {
+            pv: inteiro(&v["codigo"])?,
+            dt_venda: chrono::NaiveDate::parse_from_str(texto(&v["dtVenda"]).get(..10).unwrap_or(""), "%Y-%m-%d").ok(),
+            itens,
+        })
+    }
+}
+
 /// Quantidade programada a produzir de cada produto: soma das linhas das `ops`
 /// (as OPs em aberto). Um produto em várias OPs, ou em várias linhas da mesma, soma tudo.
 pub fn programado_por_produto(ops: &[Op]) -> HashMap<i64, f64> {
@@ -345,6 +379,22 @@ mod testes {
         assert_eq!((capa[1].cliente.as_str(), capa[1].dt_entrega.as_str()), ("PRIME 2", "2026-12-02"));
         assert_eq!(mapa[&459][0].quant, 200.0);
         assert!(!mapa.contains_key(&9), "serviço não conta");
+    }
+
+    #[test]
+    fn venda_concluida_soma_as_linhas_e_ignora_servicos() {
+        let v = VendaConcluida::from_json(&json!({"codigo": "812", "dtVenda": "2026-11-03", "produtos": [
+            {"codProduto": 10, "tipo": "produto", "quant": "2"},
+            {"codProduto": 10, "tipo": "produto", "quant": 3},
+            {"codProduto": 9, "tipo": "servico", "quant": 1},
+            {"codProduto": 11, "quant": 0},
+        ]}))
+        .unwrap();
+        assert_eq!(v.pv, 812);
+        assert_eq!(v.dt_venda, chrono::NaiveDate::from_ymd_opt(2026, 11, 3));
+        assert_eq!(v.itens, [(10, 5.0)]);
+        let sem_data = VendaConcluida::from_json(&json!({"codigo": 1, "dtVenda": "0000-00-00"})).unwrap();
+        assert_eq!(sem_data.dt_venda, None);
     }
 
     #[test]

@@ -254,6 +254,7 @@ mod testes {
             necessidade,
             simulada: 0.0,
             consumo_parcial: 0.0,
+            venda_periodo: 0.0,
             estoque: p.estoque,
             estoque_minimo: 0.0,
             controla_estoque: true,

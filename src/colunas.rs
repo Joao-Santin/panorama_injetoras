@@ -71,6 +71,8 @@ pub enum ColunaNec {
     SaldoAposOpsESimulacao,
     ConsumoParcial,
     EstoqueFisicoReal,
+    /// Consumo nos pedidos de venda concluídos do período do filtro, com as composições.
+    VendaPeriodo,
     /// Coluna criada pelo usuário (ver `ConfigColunas::personalizadas`).
     Personalizada(u64),
 }
@@ -94,6 +96,7 @@ impl Coluna for ColunaNec {
         (Self::CustoUnit, true),
         (Self::CustoFalta, true),
         (Self::NumOps, true),
+        (Self::VendaPeriodo, true),
         (Self::Codigo, false),
         (Self::EstoqueMinimo, false),
         (Self::CustoNecessidade, false),
@@ -130,6 +133,7 @@ impl Coluna for ColunaNec {
             Self::SaldoAposOpsESimulacao => "Saldo após OPs e Simulação",
             Self::ConsumoParcial => "Consumo Parcial",
             Self::EstoqueFisicoReal => "Estoque Físico Real",
+            Self::VendaPeriodo => "Venda por Período",
             Self::Personalizada(_) => "Coluna personalizada",
         }
     }
@@ -156,7 +160,8 @@ impl Coluna for ColunaNec {
             | Self::SaldoAposSimulacao
             | Self::SaldoAposOpsESimulacao
             | Self::ConsumoParcial
-            | Self::EstoqueFisicoReal => true,
+            | Self::EstoqueFisicoReal
+            | Self::VendaPeriodo => true,
             Self::Material
             | Self::Codigo
             | Self::CodigoProprio
@@ -203,6 +208,8 @@ pub enum ColunaProd {
     /// Soma das quantidades nos pedidos de venda em orçamento.
     Vendas,
     EstoqueReal,
+    /// Consumo nos pedidos de venda concluídos do período do filtro, com as composições.
+    VendaPeriodo,
     /// Coluna criada pelo usuário (ver `ConfigColunas::personalizadas`).
     Personalizada(u64),
 }
@@ -221,6 +228,7 @@ impl Coluna for ColunaProd {
         (Self::AProduzir, true),
         (Self::EstoqueReal, true),
         (Self::Vendas, true),
+        (Self::VendaPeriodo, true),
         (Self::EstoqueMinimo, true),
         (Self::PesoLiquido, true),
         (Self::PrecoCusto, true),
@@ -248,6 +256,7 @@ impl Coluna for ColunaProd {
             Self::AProduzir => "À produzir",
             Self::EstoqueReal => "Estoque real",
             Self::Vendas => "Vendas",
+            Self::VendaPeriodo => "Venda por Período",
             Self::Personalizada(_) => "Coluna personalizada",
         }
     }
@@ -268,6 +277,7 @@ impl Coluna for ColunaProd {
             | Self::ProduzidoParcial
             | Self::AProduzir
             | Self::Vendas
+            | Self::VendaPeriodo
             | Self::EstoqueReal => true,
             Self::Codigo
             | Self::CodigoProprio

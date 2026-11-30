@@ -22,11 +22,13 @@ use iced::{
 use crate::{
     api::{self, Servidor},
     calculo::{self, Alerta, Necessidade, Resultado},
+    calendario,
     coleta::{self, Analise, DadosBrutos, Progresso},
     colunas::{AcaoColuna, Alvo, Coluna, ColunaNec, ColunaPersonalizada, ColunaProd, ConfigColunas, CorColuna, Rgb},
     formula::{self, Formato, Operador, Termo},
     ordenacao::{self, Chave, OrdemColuna},
     config,
+    consumo::{self, Atalho, ConsumoPeriodo, Periodo},
     conta::{self, Cadastro, Conta},
     estrutura::{self, Estrutura, MaterialSomado, No, TipoNo},
     filtro::{self, AcaoFiltro, Busca, Filtro, Opcao, TipoUso},
@@ -113,6 +115,34 @@ pub enum VisaoComposicao {
     Custeio,
     /// Pedidos de venda em orçamento com o item: cada PV e a quantidade.
     Vendas,
+}
+
+/// Qual data do período o calendário está escolhendo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ponta {
+    Inicio,
+    Fim,
+}
+
+/// Mudanças no período da "Venda por Período", vindas do painel de filtro.
+#[derive(Debug, Clone)]
+pub enum AcaoPeriodo {
+    /// Abre (ou fecha, se já estiver aberto) o calendário da data.
+    Calendario(Ponta),
+    /// Mostra outro mês no calendário aberto.
+    Mes(chrono::NaiveDate),
+    /// Dia clicado no calendário aberto.
+    Escolher(chrono::NaiveDate),
+    Atalho(Atalho),
+}
+
+/// Calendário aberto no painel de filtro.
+#[derive(Debug, Clone, Copy)]
+struct CalendarioAberto {
+    tabela: Tabela,
+    ponta: Ponta,
+    /// Mês mostrado.
+    mes: chrono::NaiveDate,
 }
 
 /// Tabelas com colunas configuráveis.
@@ -369,6 +399,8 @@ pub enum Message {
     /// Abre (ou fecha) o painel "Filtro de busca" da tabela.
     ModoFiltro(Tabela, bool),
     Filtro(Tabela, AcaoFiltro),
+    /// Período da coluna "Venda por Período" da tabela.
+    Periodo(Tabela, AcaoPeriodo),
     /// Zera o filtro e desliga as opções "Somente..." e "Juntar locais" da tabela.
     LimparFiltros(Tabela),
     /// Abre (ou fecha) o painel "Perfil de visualização" da tabela.
@@ -732,6 +764,13 @@ pub struct App {
     modo_filtro_nec: bool,
     filtro_prod: Filtro,
     modo_filtro_prod: bool,
+    /// Período da "Venda por Período" de cada tabela (pedidos de venda concluídos).
+    periodo_nec: Periodo,
+    periodo_prod: Periodo,
+    /// Consumo de cada item no período da tabela, já com as composições (`consumo.rs`).
+    venda_periodo_nec: ConsumoPeriodo,
+    venda_periodo_prod: ConsumoPeriodo,
+    calendario: Option<CalendarioAberto>,
     perfis_nec: PainelPerfis,
     perfis_prod: PainelPerfis,
     modo_simulacoes: bool,
@@ -1009,6 +1048,11 @@ impl App {
             modo_filtro_nec: false,
             filtro_prod: Filtro::default(),
             modo_filtro_prod: false,
+            periodo_nec: Periodo::default(),
+            periodo_prod: Periodo::default(),
+            venda_periodo_nec: ConsumoPeriodo::default(),
+            venda_periodo_prod: ConsumoPeriodo::default(),
+            calendario: None,
             perfis_nec: PainelPerfis::default(),
             perfis_prod: PainelPerfis::default(),
             modo_simulacoes: false,
@@ -1138,6 +1182,8 @@ impl App {
                 // Mantém o grupo, descartando OPs que não estão mais em aberto.
                 let abertas: HashSet<i64> = self.analise.iter().flat_map(|a| &a.ops).map(|o| o.codigo).collect();
                 self.grupo_ops.retain(|c| abertas.contains(c));
+                self.recalcular_venda_periodo(Tabela::Produtos);
+                self.recalcular_venda_periodo(Tabela::Necessidades);
                 self.recalcular_grupo();
             }
             Message::Egestor(Ok(None)) => self.servidor_sem_dados = true,
@@ -1271,6 +1317,53 @@ impl App {
             Message::Filtro(Tabela::Produtos, acao) => {
                 self.filtro_prod.aplicar(acao);
                 return self.ir_para_pagina_prod(0);
+            }
+            Message::Periodo(tabela, acao) => {
+                let atual = match tabela {
+                    Tabela::Necessidades => self.periodo_nec,
+                    Tabela::Produtos => self.periodo_prod,
+                };
+                let aberto = self.calendario.filter(|c| c.tabela == tabela);
+                let novo = match acao {
+                    AcaoPeriodo::Calendario(ponta) => {
+                        self.calendario = match aberto {
+                            Some(c) if c.ponta == ponta => None,
+                            _ => {
+                                let d = if ponta == Ponta::Inicio { atual.de } else { atual.ate };
+                                Some(CalendarioAberto { tabela, ponta, mes: calendario::inicio_do_mes(d) })
+                            }
+                        };
+                        return Task::none();
+                    }
+                    AcaoPeriodo::Mes(mes) => {
+                        if let Some(c) = self.calendario.as_mut().filter(|c| c.tabela == tabela) {
+                            c.mes = mes;
+                        }
+                        return Task::none();
+                    }
+                    AcaoPeriodo::Escolher(d) => {
+                        self.calendario = None;
+                        match aberto.map(|c| c.ponta) {
+                            Some(Ponta::Inicio) => atual.com_inicio(d),
+                            Some(Ponta::Fim) => atual.com_fim(d),
+                            None => return Task::none(),
+                        }
+                    }
+                    AcaoPeriodo::Atalho(a) => {
+                        self.calendario = None;
+                        a.periodo(consumo::hoje())
+                    }
+                };
+                if novo != atual {
+                    match tabela {
+                        Tabela::Necessidades => self.periodo_nec = novo,
+                        Tabela::Produtos => self.periodo_prod = novo,
+                    }
+                    self.recalcular_venda_periodo(tabela);
+                    if tabela == Tabela::Necessidades {
+                        self.recalcular_simulacoes();
+                    }
+                }
             }
             Message::LimparFiltros(Tabela::Necessidades) => {
                 self.filtro_nec.aplicar(AcaoFiltro::Limpar);
@@ -2296,6 +2389,24 @@ impl App {
         self.recalcular_simulacoes();
     }
 
+    /// Refaz o consumo no período da tabela: mudaram os dados ou o período.
+    fn recalcular_venda_periodo(&mut self, tabela: Tabela) {
+        let periodo = match tabela {
+            Tabela::Necessidades => self.periodo_nec,
+            Tabela::Produtos => self.periodo_prod,
+        };
+        let mapa = match &self.analise {
+            Some(a) => a.vendas_concluidas.as_deref().map_or_else(ConsumoPeriodo::default, |v| {
+                consumo::consumo_por_periodo(v, a.composicoes.as_ref(), &self.locais, periodo)
+            }),
+            None => ConsumoPeriodo::default(),
+        };
+        match tabela {
+            Tabela::Necessidades => self.venda_periodo_nec = mapa,
+            Tabela::Produtos => self.venda_periodo_prod = mapa,
+        }
+    }
+
     /// Refaz as linhas da aba Necessidades: mudou o grupo, os dados, as simulações ou os lançamentos.
     fn recalcular_simulacoes(&mut self) {
         self.produzido_parcial =
@@ -2309,6 +2420,10 @@ impl App {
                     locais::juntar_necessidades(&mut s.linhas, &self.locais, &a.produtos, |p| {
                         a.categoria_de(p.cod_categoria).to_string()
                     });
+                }
+                // Com os locais juntados, já vem somado com as cópias (sem contar duas vezes).
+                for n in &mut s.linhas {
+                    n.venda_periodo = self.venda_periodo_nec.de(n.cod_insumo, self.juntar_locais_nec);
                 }
                 s
             }
@@ -3188,6 +3303,9 @@ impl App {
         ]
         .spacing(10);
 
+        col = col.push(self.view_periodo(a, tabela));
+        col = col.push(rule::horizontal(1));
+
         col = match tabela {
             Tabela::Necessidades => col.push(column![
                 campo_filtro("Ordenar", pick_list(OrdemNec::TODAS, Some(self.ordem_nec), Message::OrdemNec).text_size(13).width(Fill)),
@@ -3215,6 +3333,70 @@ impl App {
             .height(Fill)
             .style(container::bordered_box)
             .into()
+    }
+
+    /// Parte "Venda por Período" do painel de filtro: as duas datas, com calendário, e atalhos.
+    fn view_periodo<'a>(&'a self, a: &'a Analise, tabela: Tabela) -> Element<'a, Message> {
+        let periodo = match tabela {
+            Tabela::Necessidades => self.periodo_nec,
+            Tabela::Produtos => self.periodo_prod,
+        };
+        let aberto = self.calendario.filter(|c| c.tabela == tabela);
+        let acao = move |acao: AcaoPeriodo| Message::Periodo(tabela, acao);
+        let campo = |rotulo: &'a str, ponta: Ponta, data: chrono::NaiveDate| {
+            let ativo = aberto.is_some_and(|c| c.ponta == ponta);
+            column![
+                text(rotulo).size(12).style(text::secondary),
+                button(text(format!("{}  ▾", consumo::data_br(data))).size(13))
+                    .width(Fill)
+                    .style(if ativo { button::primary } else { button::secondary })
+                    .on_press(acao(AcaoPeriodo::Calendario(ponta))),
+            ]
+            .spacing(4)
+            .width(Fill)
+        };
+        let datas = row![campo("De", Ponta::Inicio, periodo.de), campo("Até", Ponta::Fim, periodo.ate)].spacing(8);
+        let atalhos = iced::widget::Row::with_children(Atalho::TODOS.iter().map(|&at| {
+            let igual = at.periodo(consumo::hoje()) == periodo;
+            button(text(at.rotulo()).size(12))
+                .padding([2, 8])
+                .style(if igual { button::primary } else { button::secondary })
+                .on_press(acao(AcaoPeriodo::Atalho(at)))
+                .into()
+        }))
+        .spacing(6)
+        .wrap()
+        .vertical_spacing(6);
+
+        let mut col = column![
+            text("Venda por Período").size(14).font(NEGRITO),
+            text("Pedidos de venda concluídos com data da venda no período. Itens que entram na composição de outros somam o consumo de tudo que os usa, em todos os níveis.")
+                .size(12)
+                .style(text::secondary),
+            datas,
+        ]
+        .spacing(8);
+        if let Some(c) = aberto {
+            let escolhida = if c.ponta == Ponta::Inicio { periodo.de } else { periodo.ate };
+            col = col.push(container(calendario::view(
+                c.mes,
+                escolhida,
+                periodo,
+                consumo::hoje(),
+                move |d| acao(AcaoPeriodo::Escolher(d)),
+                move |m| acao(AcaoPeriodo::Mes(m)),
+            ))
+            .center_x(Fill));
+        }
+        col = col.push(atalhos);
+        let resumo = match &a.vendas_concluidas {
+            None => text("O servidor ainda não guarda os pedidos concluídos: atualize o servidor.").size(12).style(text::warning),
+            Some(v) => {
+                let n = v.iter().filter(|v| v.dt_venda.is_some_and(|d| periodo.contem(d))).count();
+                text(format!("{n} pedidos concluídos de {}.", periodo.texto())).size(12).style(text::secondary)
+            }
+        };
+        col.push(resumo).into()
     }
 
     /// Botão "Perfil de visualização": mostra o perfil em uso, com "*" se os filtros ou
@@ -4087,7 +4269,13 @@ impl App {
     // ------------------------------------------------------- Produtos ---
 
     fn view_produtos<'a>(&'a self, a: &'a Analise) -> Element<'a, Message> {
-        let ctx = CtxProd { a, produzido: &self.produzido_parcial, locais: self.locais_juntados(), cfg: &self.config_prod };
+        let ctx = CtxProd {
+            a,
+            produzido: &self.produzido_parcial,
+            venda_periodo: &self.venda_periodo_prod,
+            locais: self.locais_juntados(),
+            cfg: &self.config_prod,
+        };
         let mut todos = self.produtos_filtrados(a);
         // Com texto na busca, os mais parecidos vêm primeiro. O código desempata descrições
         // iguais, para cada item ficar sempre na mesma página.
@@ -4562,6 +4750,8 @@ fn view_paginacao<'a>(p: Paginacao) -> Element<'a, Message> {
 struct CtxProd<'a> {
     a: &'a Analise,
     produzido: &'a HashMap<i64, f64>,
+    /// Consumo de cada item no período do filtro, com as composições.
+    venda_periodo: &'a ConsumoPeriodo,
     /// `Some` com os locais juntados.
     locais: Option<&'a Locais>,
     cfg: &'a ConfigColunas<ColunaProd>,
@@ -4589,6 +4779,11 @@ impl<'a> CtxProd<'a> {
         self.somar(p, |c| self.a.total_vendas(c))
     }
 
+    /// Com os locais juntados, já vem somado com as cópias (sem contar duas vezes).
+    fn venda_periodo(self, p: &Produto) -> f64 {
+        self.venda_periodo.de(p.codigo, self.locais.is_some())
+    }
+
     /// Com os locais juntados, o estoque é a soma de todos os locais.
     fn estoque(self, p: &Produto) -> f64 {
         self.locais.map_or(p.estoque, |l| l.total(p))
@@ -4606,6 +4801,7 @@ impl<'a> CtxProd<'a> {
             ColunaProd::ProduzidoParcial => self.produzido(p),
             ColunaProd::AProduzir => self.programado(p) - self.produzido(p),
             ColunaProd::Vendas => self.vendas(p),
+            ColunaProd::VendaPeriodo => self.venda_periodo(p),
             ColunaProd::EstoqueReal => self.estoque(p) + self.produzido(p),
             ColunaProd::Codigo
             | ColunaProd::CodigoProprio
@@ -4695,6 +4891,13 @@ fn coluna_produto<'a>(
         ColunaProd::Vendas => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.vendas {
             None => cel("—").style(text::secondary),
             Some(_) => match ctx.vendas(p) {
+                v if v != 0.0 => cel(fmt::qtd(v)),
+                _ => cel("—").style(text::secondary),
+            },
+        }),
+        ColunaProd::VendaPeriodo => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.vendas_concluidas {
+            None => cel("—").style(text::secondary),
+            Some(_) => match ctx.venda_periodo(p) {
                 v if v != 0.0 => cel(fmt::qtd(v)),
                 _ => cel("—").style(text::secondary),
             },
@@ -5096,6 +5299,9 @@ fn coluna_necessidade<'a>(
         ColunaNec::ConsumoParcial => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
             if n.consumo_parcial > 0.0 { cel(fmt::qtd(n.consumo_parcial)) } else { cel("—").style(text::secondary) }
         }),
+        ColunaNec::VendaPeriodo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
+            if n.venda_periodo != 0.0 { cel(fmt::qtd(n.venda_periodo)) } else { cel("—").style(text::secondary) }
+        }),
         ColunaNec::EstoqueFisicoReal => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
             let real = n.estoque_fisico_real();
             cel(fmt::qtd(real)).style(if real < 0.0 { text::danger } else { sem_cor })
@@ -5158,6 +5364,7 @@ fn valor_necessidade(c: ColunaNec, n: &Necessidade) -> Option<f64> {
         ColunaNec::SaldoAposOpsESimulacao => n.saldo_apos_ops_e_simulacao(),
         ColunaNec::ConsumoParcial => n.consumo_parcial,
         ColunaNec::EstoqueFisicoReal => n.estoque_fisico_real(),
+        ColunaNec::VendaPeriodo => n.venda_periodo,
         ColunaNec::Material
         | ColunaNec::Codigo
         | ColunaNec::CodigoProprio

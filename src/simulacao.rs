@@ -156,6 +156,7 @@ fn linha_nova(a: &Analise, item: &ItemComposicao) -> Necessidade {
         necessidade: 0.0,
         simulada: 0.0,
         consumo_parcial: 0.0,
+        venda_periodo: 0.0,
         estoque: cad.map_or(0.0, |p| p.estoque),
         estoque_minimo: cad.map_or(0.0, |p| p.estoque_minimo),
         controla_estoque: cad.is_some_and(|p| p.controlar_estoque),
@@ -243,6 +244,7 @@ mod testes {
             composicoes: Some(composicoes),
             categorias: vec![json!({"codigo": 14, "nome": "Mão-de-Obra"}), json!({"codigo": 13, "nome": "Compras"})],
             vendas: None,
+            vendas_concluidas: None,
         })
     }
 

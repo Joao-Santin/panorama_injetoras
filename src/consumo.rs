@@ -1,0 +1,374 @@
+//! "Venda por Período": quanto de cada item saiu nos pedidos de venda concluídos
+//! de um período, contando as composições.
+//!
+//! O consumo de um item é a venda direta dele mais o que foi usado dele em tudo
+//! que o contém, em todos os níveis. Ex.: o bico 4000032 vai 2 por bomba 2000016
+//! e 1 por filtro 2000724; vendidas 10 bombas e 5 filtros, o bico consumiu
+//! 10 × 2 + 5 × 1 = 25. Se a bomba também levasse um filtro, o filtro de dentro
+//! dela entraria no consumo do filtro (e no do bico, pelo filtro).
+//!
+//! As quantidades da composição entram com a perda cadastrada, igual à aba Necessidades.
+
+use std::collections::HashMap;
+
+use chrono::{Datelike, Local, NaiveDate};
+
+use crate::{
+    locais::Locais,
+    modelo::{ItemComposicao, VendaConcluida},
+};
+
+/// Período de busca, com as duas pontas inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Periodo {
+    pub de: NaiveDate,
+    pub ate: NaiveDate,
+}
+
+/// Atalhos do painel de filtro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Atalho {
+    EsteMes,
+    MesPassado,
+    Ultimos90Dias,
+    EsteAno,
+}
+
+impl Atalho {
+    pub const TODOS: [Atalho; 4] = [Self::EsteMes, Self::MesPassado, Self::Ultimos90Dias, Self::EsteAno];
+
+    pub fn rotulo(self) -> &'static str {
+        match self {
+            Self::EsteMes => "Este mês",
+            Self::MesPassado => "Mês passado",
+            Self::Ultimos90Dias => "Últimos 90 dias",
+            Self::EsteAno => "Este ano",
+        }
+    }
+
+    pub fn periodo(self, hoje: NaiveDate) -> Periodo {
+        let inicio_do_mes = hoje.with_day(1).unwrap_or(hoje);
+        match self {
+            Self::EsteMes => Periodo { de: inicio_do_mes, ate: hoje },
+            Self::MesPassado => {
+                let ate = inicio_do_mes.pred_opt().unwrap_or(inicio_do_mes);
+                Periodo { de: ate.with_day(1).unwrap_or(ate), ate }
+            }
+            Self::Ultimos90Dias => Periodo { de: hoje - chrono::Duration::days(89), ate: hoje },
+            Self::EsteAno => Periodo { de: NaiveDate::from_ymd_opt(hoje.year(), 1, 1).unwrap_or(hoje), ate: hoje },
+        }
+    }
+}
+
+pub fn hoje() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+impl Default for Periodo {
+    /// Os últimos 90 dias.
+    fn default() -> Self {
+        Atalho::Ultimos90Dias.periodo(hoje())
+    }
+}
+
+impl Periodo {
+    pub fn contem(self, d: NaiveDate) -> bool {
+        self.de <= d && d <= self.ate
+    }
+
+    /// Muda uma das pontas; se ela passar da outra, a outra vem junto.
+    pub fn com_inicio(self, de: NaiveDate) -> Self {
+        Self { de, ate: self.ate.max(de) }
+    }
+
+    pub fn com_fim(self, ate: NaiveDate) -> Self {
+        Self { de: self.de.min(ate), ate }
+    }
+
+    /// "01/09/2026 a 30/11/2026".
+    pub fn texto(self) -> String {
+        format!("{} a {}", data_br(self.de), data_br(self.ate))
+    }
+}
+
+/// "2026-11-30" → "30/11/2026".
+pub fn data_br(d: NaiveDate) -> String {
+    d.format("%d/%m/%Y").to_string()
+}
+
+/// Venda direta de cada produto nos pedidos concluídos do período.
+pub fn vendas_diretas(vendas: &[VendaConcluida], periodo: Periodo) -> HashMap<i64, f64> {
+    let mut total = HashMap::new();
+    for v in vendas.iter().filter(|v| v.dt_venda.is_some_and(|d| periodo.contem(d))) {
+        for &(cod, quant) in &v.itens {
+            *total.entry(cod).or_insert(0.0) += quant;
+        }
+    }
+    total
+}
+
+/// Consumo no período, item a item e com os locais juntados.
+#[derive(Debug, Clone, Default)]
+pub struct ConsumoPeriodo {
+    /// Por código, cada cópia (almoxarifado, transformação...) separada do item de produção.
+    pub separado: HashMap<i64, f64>,
+    /// Pelo código do item de produção, já somando as cópias (ver `consumo_por_periodo`).
+    pub juntado: HashMap<i64, f64>,
+}
+
+impl ConsumoPeriodo {
+    /// Consumo do item; com `juntar`, o do item de produção com as cópias.
+    pub fn de(&self, codigo: i64, juntar: bool) -> f64 {
+        let mapa = if juntar { &self.juntado } else { &self.separado };
+        mapa.get(&codigo).copied().unwrap_or(0.0)
+    }
+}
+
+/// Consumo de cada item no período: a venda direta mais o que foi usado dele nas
+/// composições de tudo que foi vendido, em todos os níveis.
+///
+/// Uma cópia em outro local (almoxarifado...) sem composição própria é aberta com a
+/// composição do item de produção: é o mesmo produto guardado em outro lugar.
+///
+/// Com os locais juntados, toda cópia (transformação, almoxarifado...) vira o item de
+/// produção (o pai) antes da explosão: a venda das cópias soma na venda do pai e a
+/// explosão parte do pai, com a composição dele. Ex.: a bomba 2000016 junta a venda
+/// dela com a de 2000924, 2100831 e 2101013, e o bico sai de 2 por bomba desse total.
+/// Uma cópia que aparece dentro de uma composição também vira o pai.
+///
+/// Separado, cada item mostra só o que ele mesmo vendeu: o pai (ex.: 2000016) não
+/// conta a venda das cópias de transformação dele, mesmo quando a cópia leva o pai
+/// na composição. A explosão passa pelo pai do mesmo jeito, então os materiais dele
+/// (bico, êmbolo...) contam a venda das cópias.
+pub fn consumo_por_periodo(
+    vendas: &[VendaConcluida],
+    composicoes: Option<&HashMap<i64, Vec<ItemComposicao>>>,
+    locais: &Locais,
+    periodo: Periodo,
+) -> ConsumoPeriodo {
+    let vazio = HashMap::new();
+    let copia_de: HashMap<i64, i64> =
+        locais.outros.iter().flat_map(|(alvo, v)| v.iter().map(move |x| (x.codigo, *alvo))).collect();
+    let mut diretas: Vec<(i64, f64)> = vendas_diretas(vendas, periodo).into_iter().collect();
+    diretas.sort_by_key(|(c, _)| *c); // ordem fixa: a soma sai sempre igual
+    let explodir = |juntar: bool| {
+        let mut e = Explosao { composicoes: composicoes.unwrap_or(&vazio), copia_de: &copia_de, juntar, total: HashMap::new() };
+        // Juntando, a venda das cópias soma na do pai antes de explodir.
+        let mut vendas: Vec<(i64, f64)> = Vec::new();
+        for &(cod, qtd) in &diretas {
+            let cod = e.no(cod);
+            match vendas.iter_mut().find(|(c, _)| *c == cod) {
+                Some((_, q)) => *q += qtd,
+                None => vendas.push((cod, qtd)),
+            }
+        }
+        for (cod, qtd) in vendas {
+            e.abrir(cod, qtd, true, &mut vec![cod]);
+        }
+        e.total
+    };
+    ConsumoPeriodo { separado: explodir(false), juntado: explodir(true) }
+}
+
+struct Explosao<'a> {
+    composicoes: &'a HashMap<i64, Vec<ItemComposicao>>,
+    /// Cópia em outro local → item de produção.
+    copia_de: &'a HashMap<i64, i64>,
+    /// Cada cópia vira o item de produção dela (o pai).
+    juntar: bool,
+    total: HashMap<i64, f64>,
+}
+
+impl Explosao<'_> {
+    /// Onde o código conta: juntando, a cópia vira o pai; separado, ele mesmo.
+    fn no(&self, cod: i64) -> i64 {
+        if self.juntar { self.copia_de.get(&cod).copied().unwrap_or(cod) } else { cod }
+    }
+
+    fn itens(&self, cod: i64) -> &[ItemComposicao] {
+        match self.composicoes.get(&cod) {
+            Some(itens) => itens,
+            None => self.copia_de.get(&cod).and_then(|alvo| self.composicoes.get(alvo)).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    /// Item de produção da cópia (o próprio código, se não for cópia).
+    fn pai(&self, cod: i64) -> i64 {
+        self.copia_de.get(&cod).copied().unwrap_or(cod)
+    }
+
+    /// Soma `qtd` de `cod` (se `contar`) e abre a composição dele. `caminho` evita laço em
+    /// cadastro circular.
+    fn abrir(&mut self, cod: i64, qtd: f64, contar: bool, caminho: &mut Vec<i64>) {
+        if contar {
+            *self.total.entry(cod).or_insert(0.0) += qtd;
+        }
+        let itens: Vec<(i64, f64)> = self.itens(cod).iter().map(|i| (self.no(i.cod_insumo), i.qtd_para(qtd))).collect();
+        for (filho, q) in itens {
+            if caminho.contains(&filho) || q == 0.0 {
+                continue;
+            }
+            // Separado: a cópia que leva o próprio pai (ou outra cópia dele) não soma nele.
+            let mesma_familia = self.copia_de.contains_key(&cod) && self.pai(filho) == self.pai(cod);
+            caminho.push(filho);
+            self.abrir(filho, q, !mesma_familia, caminho);
+            caminho.pop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use serde_json::json;
+
+    use super::*;
+    use crate::modelo::composicoes_de_json;
+
+    fn d(dia: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, dia).unwrap()
+    }
+
+    fn venda(pv: i64, dia: u32, itens: &[(i64, f64)]) -> VendaConcluida {
+        VendaConcluida { pv, dt_venda: Some(d(dia)), itens: itens.to_vec() }
+    }
+
+    /// (pai, [(filho, qtd, perda %)])
+    type Comp<'x> = (i64, &'x [(i64, f64, f64)]);
+
+    fn composicoes(c: &[Comp]) -> HashMap<i64, Vec<ItemComposicao>> {
+        let linhas: Vec<_> = c
+            .iter()
+            .map(|(pai, itens)| {
+                let insumos: Vec<_> = itens
+                    .iter()
+                    .map(|(f, q, p)| json!({"codInsumo": f.to_string(), "quant": q.to_string(), "pPerda": p.to_string()}))
+                    .collect();
+                json!({"cod": pai.to_string(), "insumos": insumos})
+            })
+            .collect();
+        composicoes_de_json(&linhas)
+    }
+
+    const BOMBA: i64 = 2000016;
+    const FILTRO: i64 = 2000724;
+    const BICO: i64 = 4000032;
+    const CORPO: i64 = 4000001;
+    const RESINA: i64 = 3000050;
+
+    #[test]
+    fn bico_conta_a_venda_da_bomba_e_do_filtro() {
+        let comp = composicoes(&[
+            (BOMBA, &[(BICO, 2.0, 0.0), (CORPO, 1.0, 0.0)]),
+            (FILTRO, &[(BICO, 1.0, 0.0)]),
+            (CORPO, &[(RESINA, 0.05, 0.0)]),
+        ]);
+        let vendas = [venda(1, 3, &[(BOMBA, 10.0)]), venda(2, 10, &[(FILTRO, 5.0), (BICO, 7.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado;
+        assert_eq!(c[&BOMBA], 10.0);
+        assert_eq!(c[&FILTRO], 5.0);
+        assert_eq!(c[&BICO], 10.0 * 2.0 + 5.0 + 7.0, "bomba × 2 + filtro × 1 + venda direta");
+        assert_eq!(c[&CORPO], 10.0);
+        assert!((c[&RESINA] - 0.5).abs() < 1e-12, "desce todos os níveis");
+    }
+
+    #[test]
+    fn composto_dentro_de_composto_soma_nos_dois() {
+        // A bomba leva 1 filtro, e o filtro leva 1 bico: o filtro de dentro da bomba conta.
+        let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 0.0), (FILTRO, 1.0, 0.0)]), (FILTRO, &[(BICO, 1.0, 0.0)])]);
+        let vendas = [venda(1, 3, &[(BOMBA, 10.0), (FILTRO, 5.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado;
+        assert_eq!(c[&FILTRO], 15.0);
+        assert_eq!(c[&BICO], 10.0 * 2.0 + 15.0);
+    }
+
+    #[test]
+    fn so_o_periodo_e_com_perda() {
+        let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 10.0)])]);
+        let vendas = [venda(1, 1, &[(BOMBA, 1.0)]), venda(2, 15, &[(BOMBA, 10.0)]), venda(3, 30, &[(BOMBA, 100.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(15) }).separado;
+        assert_eq!(c[&BOMBA], 11.0, "as duas pontas entram");
+        assert!((c[&BICO] - 11.0 * 2.2).abs() < 1e-9);
+        let sem_data = [VendaConcluida { pv: 9, dt_venda: None, itens: vec![(BOMBA, 5.0)] }];
+        assert!(consumo_por_periodo(&sem_data, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado.is_empty());
+    }
+
+    #[test]
+    fn cadastro_circular_nao_trava() {
+        let comp = composicoes(&[(BOMBA, &[(FILTRO, 1.0, 0.0)]), (FILTRO, &[(BOMBA, 1.0, 0.0), (BICO, 1.0, 0.0)])]);
+        let vendas = [venda(1, 3, &[(BOMBA, 2.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado;
+        assert_eq!((c[&BOMBA], c[&FILTRO], c[&BICO]), (2.0, 2.0, 2.0));
+    }
+
+    #[test]
+    fn copia_sem_composicao_usa_a_do_item_de_producao() {
+        const COPIA: i64 = 9000016;
+        let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 0.0)])]);
+        let mut locais = Locais::default();
+        locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Almoxarifado".into(), codigo: COPIA, estoque: 0.0 }]);
+        locais.copias.insert(COPIA);
+        let vendas = [venda(1, 3, &[(COPIA, 4.0), (BOMBA, 1.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) });
+        assert_eq!((c.separado[&COPIA], c.separado[&BOMBA], c.separado[&BICO]), (4.0, 1.0, 10.0));
+        // Juntando, a cópia do almoxarifado (que não leva a bomba) soma na bomba.
+        assert_eq!((c.de(BOMBA, true), c.de(BICO, true)), (5.0, 10.0));
+    }
+
+    #[test]
+    fn juntando_a_venda_das_copias_soma_no_pai_e_explode_pela_composicao_dele() {
+        // Cópias de transformação da bomba: uma leva a bomba, outra tem composição diferente.
+        const KIT: i64 = 2101013;
+        const FORA: i64 = 2000924;
+        const MANGUEIRA: i64 = 3000999;
+        let comp = composicoes(&[
+            (BOMBA, &[(BICO, 2.0, 0.0)]),
+            (KIT, &[(BOMBA, 1.0, 0.0), (MANGUEIRA, 1.0, 0.0)]),
+            (FORA, &[(CORPO, 1.0, 0.0)]),
+            (FILTRO, &[(BICO, 1.0, 0.0)]),
+        ]);
+        let mut locais = Locais::default();
+        let local = |codigo| crate::locais::Local { nome: "Transformação".into(), codigo, estoque: 0.0 };
+        locais.outros.insert(BOMBA, vec![local(KIT), local(FORA)]);
+        locais.copias.extend([KIT, FORA]);
+        let vendas = [venda(1, 3, &[(BOMBA, 960.0), (KIT, 1170.0), (FORA, 180.0), (FILTRO, 5.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) });
+        assert_eq!(c.de(BOMBA, true), 960.0 + 1170.0 + 180.0);
+        assert_eq!(c.de(BICO, true), 2.0 * 2310.0 + 5.0, "2 por bomba do total juntado + filtro");
+        assert_eq!(c.de(MANGUEIRA, true), 0.0, "a explosão parte da composição do pai");
+        assert_eq!(c.de(CORPO, true), 0.0);
+        // Separado, a bomba mostra só a venda dela; cada cópia explode pela própria composição,
+        // e o bico conta a bomba de dentro do kit.
+        assert_eq!((c.de(BOMBA, false), c.de(KIT, false), c.de(MANGUEIRA, false), c.de(CORPO, false)), (960.0, 1170.0, 1170.0, 180.0));
+        assert_eq!(c.de(BICO, false), 2.0 * (960.0 + 1170.0) + 5.0);
+    }
+
+    #[test]
+    fn kit_de_transformacao_que_leva_a_bomba_nao_conta_duas_vezes() {
+        // O kit é cópia (transformação) da bomba e leva 1 bomba; a bomba leva 1 êmbolo.
+        const KIT: i64 = 2101031;
+        const EMBOLO: i64 = 4000017;
+        let comp = composicoes(&[(KIT, &[(BOMBA, 1.0, 0.0)]), (BOMBA, &[(EMBOLO, 1.0, 0.0)])]);
+        let mut locais = Locais::default();
+        locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Transformação".into(), codigo: KIT, estoque: 0.0 }]);
+        locais.copias.insert(KIT);
+        let vendas = [venda(1, 3, &[(KIT, 853.0), (BOMBA, 600.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) });
+        assert_eq!((c.de(KIT, false), c.de(BOMBA, false), c.de(EMBOLO, false)), (853.0, 600.0, 1453.0));
+        assert_eq!(c.de(BOMBA, true), 1453.0, "1 bomba por kit, não 2");
+        assert_eq!(c.de(EMBOLO, true), 1453.0, "1 para 1 com a bomba");
+    }
+
+    #[test]
+    fn atalhos_e_pontas_do_periodo() {
+        let hoje = d(30);
+        assert_eq!(Atalho::EsteMes.periodo(hoje), Periodo { de: d(1), ate: hoje });
+        let passado = Atalho::MesPassado.periodo(hoje);
+        assert_eq!((passado.de.to_string(), passado.ate.to_string()), ("2026-10-01".into(), "2026-10-31".into()));
+        assert_eq!(Atalho::Ultimos90Dias.periodo(hoje).de.to_string(), "2026-09-02", "90 dias contando hoje");
+        assert_eq!(Atalho::EsteAno.periodo(hoje).de.to_string(), "2026-01-01");
+        let p = Periodo { de: d(10), ate: d(20) };
+        assert_eq!(p.com_inicio(d(25)), Periodo { de: d(25), ate: d(25) });
+        assert_eq!(p.com_fim(d(5)), Periodo { de: d(5), ate: d(5) });
+        assert_eq!(p.texto(), "10/11/2026 a 20/11/2026");
+    }
+}
