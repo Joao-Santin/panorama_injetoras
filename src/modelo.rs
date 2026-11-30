@@ -255,6 +255,8 @@ pub struct VendaConcluida {
     pub pv: i64,
     /// `None` = data ausente ou inválida (a venda não entra em nenhum período).
     pub dt_venda: Option<chrono::NaiveDate>,
+    /// Data de entrega; `None` = sem data (ou inválida).
+    pub dt_entrega: Option<chrono::NaiveDate>,
     /// (código do produto, quantidade). Só os itens do tipo produto.
     pub itens: Vec<(i64, f64)>,
 }
@@ -276,10 +278,16 @@ impl VendaConcluida {
         itens.retain(|(_, q)| *q != 0.0);
         Some(Self {
             pv: inteiro(&v["codigo"])?,
-            dt_venda: chrono::NaiveDate::parse_from_str(texto(&v["dtVenda"]).get(..10).unwrap_or(""), "%Y-%m-%d").ok(),
+            dt_venda: data_iso(&v["dtVenda"]),
+            dt_entrega: data_iso(&v["dtEntrega"]),
             itens,
         })
     }
+}
+
+/// "2026-11-03" (ou "2026-11-03 10:00:00") → data; vazio, "0000-00-00" etc. → `None`.
+fn data_iso(v: &Value) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(texto(v).get(..10).unwrap_or(""), "%Y-%m-%d").ok()
 }
 
 /// Quantidade programada a produzir de cada produto: soma das linhas das `ops`
@@ -383,7 +391,7 @@ mod testes {
 
     #[test]
     fn venda_concluida_soma_as_linhas_e_ignora_servicos() {
-        let v = VendaConcluida::from_json(&json!({"codigo": "812", "dtVenda": "2026-11-03", "produtos": [
+        let v = VendaConcluida::from_json(&json!({"codigo": "812", "dtVenda": "2026-11-03", "dtEntrega": "2026-11-10", "produtos": [
             {"codProduto": 10, "tipo": "produto", "quant": "2"},
             {"codProduto": 10, "tipo": "produto", "quant": 3},
             {"codProduto": 9, "tipo": "servico", "quant": 1},
@@ -392,9 +400,10 @@ mod testes {
         .unwrap();
         assert_eq!(v.pv, 812);
         assert_eq!(v.dt_venda, chrono::NaiveDate::from_ymd_opt(2026, 11, 3));
+        assert_eq!(v.dt_entrega, chrono::NaiveDate::from_ymd_opt(2026, 11, 10));
         assert_eq!(v.itens, [(10, 5.0)]);
         let sem_data = VendaConcluida::from_json(&json!({"codigo": 1, "dtVenda": "0000-00-00"})).unwrap();
-        assert_eq!(sem_data.dt_venda, None);
+        assert_eq!((sem_data.dt_venda, sem_data.dt_entrega), (None, None));
     }
 
     #[test]

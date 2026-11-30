@@ -25,6 +25,34 @@ pub struct Periodo {
     pub ate: NaiveDate,
 }
 
+/// Qual data do pedido decide se ele entra no período.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BaseData {
+    /// Data de entrega; o pedido sem data de entrega vai pela data da venda.
+    #[default]
+    Entrega,
+    Venda,
+}
+
+impl BaseData {
+    pub const TODAS: [BaseData; 2] = [Self::Entrega, Self::Venda];
+
+    pub fn rotulo(self) -> &'static str {
+        match self {
+            Self::Entrega => "Data de entrega",
+            Self::Venda => "Data da venda",
+        }
+    }
+
+    /// A data do pedido que conta para o período (`None` = não entra em nenhum).
+    pub fn data(self, v: &VendaConcluida) -> Option<NaiveDate> {
+        match self {
+            Self::Entrega => v.dt_entrega.or(v.dt_venda),
+            Self::Venda => v.dt_venda,
+        }
+    }
+}
+
 /// Atalhos do painel de filtro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Atalho {
@@ -97,9 +125,9 @@ pub fn data_br(d: NaiveDate) -> String {
 }
 
 /// Venda direta de cada produto nos pedidos concluídos do período.
-pub fn vendas_diretas(vendas: &[VendaConcluida], periodo: Periodo) -> HashMap<i64, f64> {
+pub fn vendas_diretas(vendas: &[VendaConcluida], periodo: Periodo, base: BaseData) -> HashMap<i64, f64> {
     let mut total = HashMap::new();
-    for v in vendas.iter().filter(|v| v.dt_venda.is_some_and(|d| periodo.contem(d))) {
+    for v in vendas.iter().filter(|v| base.data(v).is_some_and(|d| periodo.contem(d))) {
         for &(cod, quant) in &v.itens {
             *total.entry(cod).or_insert(0.0) += quant;
         }
@@ -145,11 +173,12 @@ pub fn consumo_por_periodo(
     composicoes: Option<&HashMap<i64, Vec<ItemComposicao>>>,
     locais: &Locais,
     periodo: Periodo,
+    base: BaseData,
 ) -> ConsumoPeriodo {
     let vazio = HashMap::new();
     let copia_de: HashMap<i64, i64> =
         locais.outros.iter().flat_map(|(alvo, v)| v.iter().map(move |x| (x.codigo, *alvo))).collect();
-    let mut diretas: Vec<(i64, f64)> = vendas_diretas(vendas, periodo).into_iter().collect();
+    let mut diretas: Vec<(i64, f64)> = vendas_diretas(vendas, periodo, base).into_iter().collect();
     diretas.sort_by_key(|(c, _)| *c); // ordem fixa: a soma sai sempre igual
     let explodir = |juntar: bool| {
         let mut e = Explosao { composicoes: composicoes.unwrap_or(&vazio), copia_de: &copia_de, juntar, total: HashMap::new() };
@@ -229,7 +258,25 @@ mod testes {
     }
 
     fn venda(pv: i64, dia: u32, itens: &[(i64, f64)]) -> VendaConcluida {
-        VendaConcluida { pv, dt_venda: Some(d(dia)), itens: itens.to_vec() }
+        VendaConcluida { pv, dt_venda: Some(d(dia)), dt_entrega: None, itens: itens.to_vec() }
+    }
+
+    #[test]
+    fn periodo_pela_entrega_ou_pela_venda() {
+        let entregue = |pv, venda, entrega: Option<u32>| VendaConcluida {
+            pv,
+            dt_venda: Some(d(venda)),
+            dt_entrega: entrega.map(d),
+            itens: vec![(BOMBA, 1.0)],
+        };
+        // Vendido dia 5 e entregue dia 20; vendido dia 18 sem data de entrega.
+        let vendas = [entregue(1, 5, Some(20)), entregue(2, 18, None)];
+        let ate_15 = Periodo { de: d(1), ate: d(15) };
+        let de_16 = Periodo { de: d(16), ate: d(30) };
+        assert_eq!(vendas_diretas(&vendas, ate_15, BaseData::Venda).get(&BOMBA), Some(&1.0));
+        assert_eq!(vendas_diretas(&vendas, de_16, BaseData::Venda).get(&BOMBA), Some(&1.0));
+        assert_eq!(vendas_diretas(&vendas, ate_15, BaseData::Entrega).get(&BOMBA), None);
+        assert_eq!(vendas_diretas(&vendas, de_16, BaseData::Entrega).get(&BOMBA), Some(&2.0));
     }
 
     /// (pai, [(filho, qtd, perda %)])
@@ -263,7 +310,7 @@ mod testes {
             (CORPO, &[(RESINA, 0.05, 0.0)]),
         ]);
         let vendas = [venda(1, 3, &[(BOMBA, 10.0)]), venda(2, 10, &[(FILTRO, 5.0), (BICO, 7.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado;
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }, BaseData::Entrega).separado;
         assert_eq!(c[&BOMBA], 10.0);
         assert_eq!(c[&FILTRO], 5.0);
         assert_eq!(c[&BICO], 10.0 * 2.0 + 5.0 + 7.0, "bomba × 2 + filtro × 1 + venda direta");
@@ -276,7 +323,7 @@ mod testes {
         // A bomba leva 1 filtro, e o filtro leva 1 bico: o filtro de dentro da bomba conta.
         let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 0.0), (FILTRO, 1.0, 0.0)]), (FILTRO, &[(BICO, 1.0, 0.0)])]);
         let vendas = [venda(1, 3, &[(BOMBA, 10.0), (FILTRO, 5.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado;
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }, BaseData::Entrega).separado;
         assert_eq!(c[&FILTRO], 15.0);
         assert_eq!(c[&BICO], 10.0 * 2.0 + 15.0);
     }
@@ -285,18 +332,18 @@ mod testes {
     fn so_o_periodo_e_com_perda() {
         let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 10.0)])]);
         let vendas = [venda(1, 1, &[(BOMBA, 1.0)]), venda(2, 15, &[(BOMBA, 10.0)]), venda(3, 30, &[(BOMBA, 100.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(15) }).separado;
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(15) }, BaseData::Entrega).separado;
         assert_eq!(c[&BOMBA], 11.0, "as duas pontas entram");
         assert!((c[&BICO] - 11.0 * 2.2).abs() < 1e-9);
-        let sem_data = [VendaConcluida { pv: 9, dt_venda: None, itens: vec![(BOMBA, 5.0)] }];
-        assert!(consumo_por_periodo(&sem_data, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado.is_empty());
+        let sem_data = [VendaConcluida { pv: 9, dt_venda: None, dt_entrega: None, itens: vec![(BOMBA, 5.0)] }];
+        assert!(consumo_por_periodo(&sem_data, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }, BaseData::Entrega).separado.is_empty());
     }
 
     #[test]
     fn cadastro_circular_nao_trava() {
         let comp = composicoes(&[(BOMBA, &[(FILTRO, 1.0, 0.0)]), (FILTRO, &[(BOMBA, 1.0, 0.0), (BICO, 1.0, 0.0)])]);
         let vendas = [venda(1, 3, &[(BOMBA, 2.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }).separado;
+        let c = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), Periodo { de: d(1), ate: d(30) }, BaseData::Entrega).separado;
         assert_eq!((c[&BOMBA], c[&FILTRO], c[&BICO]), (2.0, 2.0, 2.0));
     }
 
@@ -308,7 +355,7 @@ mod testes {
         locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Almoxarifado".into(), codigo: COPIA, estoque: 0.0 }]);
         locais.copias.insert(COPIA);
         let vendas = [venda(1, 3, &[(COPIA, 4.0), (BOMBA, 1.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) });
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);
         assert_eq!((c.separado[&COPIA], c.separado[&BOMBA], c.separado[&BICO]), (4.0, 1.0, 10.0));
         // Juntando, a cópia do almoxarifado (que não leva a bomba) soma na bomba.
         assert_eq!((c.de(BOMBA, true), c.de(BICO, true)), (5.0, 10.0));
@@ -331,7 +378,7 @@ mod testes {
         locais.outros.insert(BOMBA, vec![local(KIT), local(FORA)]);
         locais.copias.extend([KIT, FORA]);
         let vendas = [venda(1, 3, &[(BOMBA, 960.0), (KIT, 1170.0), (FORA, 180.0), (FILTRO, 5.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) });
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);
         assert_eq!(c.de(BOMBA, true), 960.0 + 1170.0 + 180.0);
         assert_eq!(c.de(BICO, true), 2.0 * 2310.0 + 5.0, "2 por bomba do total juntado + filtro");
         assert_eq!(c.de(MANGUEIRA, true), 0.0, "a explosão parte da composição do pai");
@@ -352,7 +399,7 @@ mod testes {
         locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Transformação".into(), codigo: KIT, estoque: 0.0 }]);
         locais.copias.insert(KIT);
         let vendas = [venda(1, 3, &[(KIT, 853.0), (BOMBA, 600.0)])];
-        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) });
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);
         assert_eq!((c.de(KIT, false), c.de(BOMBA, false), c.de(EMBOLO, false)), (853.0, 600.0, 1453.0));
         assert_eq!(c.de(BOMBA, true), 1453.0, "1 bomba por kit, não 2");
         assert_eq!(c.de(EMBOLO, true), 1453.0, "1 para 1 com a bomba");

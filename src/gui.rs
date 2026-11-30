@@ -28,7 +28,7 @@ use crate::{
     formula::{self, Formato, Operador, Termo},
     ordenacao::{self, Chave, OrdemColuna},
     config,
-    consumo::{self, Atalho, ConsumoPeriodo, Periodo},
+    consumo::{self, Atalho, BaseData, ConsumoPeriodo, Periodo},
     conta::{self, Cadastro, Conta},
     estrutura::{self, Estrutura, MaterialSomado, No, TipoNo},
     filtro::{self, AcaoFiltro, Busca, Filtro, Opcao, TipoUso},
@@ -134,6 +134,8 @@ pub enum AcaoPeriodo {
     /// Dia clicado no calendário aberto.
     Escolher(chrono::NaiveDate),
     Atalho(Atalho),
+    /// Qual data do pedido conta: a de entrega ou a da venda.
+    Base(BaseData),
 }
 
 /// Calendário aberto no painel de filtro.
@@ -767,6 +769,8 @@ pub struct App {
     /// Período da "Venda por Período" de cada tabela (pedidos de venda concluídos).
     periodo_nec: Periodo,
     periodo_prod: Periodo,
+    base_nec: BaseData,
+    base_prod: BaseData,
     /// Consumo de cada item no período da tabela, já com as composições (`consumo.rs`).
     venda_periodo_nec: ConsumoPeriodo,
     venda_periodo_prod: ConsumoPeriodo,
@@ -1050,6 +1054,8 @@ impl App {
             modo_filtro_prod: false,
             periodo_nec: Periodo::default(),
             periodo_prod: Periodo::default(),
+            base_nec: BaseData::default(),
+            base_prod: BaseData::default(),
             venda_periodo_nec: ConsumoPeriodo::default(),
             venda_periodo_prod: ConsumoPeriodo::default(),
             calendario: None,
@@ -1323,8 +1329,22 @@ impl App {
                     Tabela::Necessidades => self.periodo_nec,
                     Tabela::Produtos => self.periodo_prod,
                 };
+                if let AcaoPeriodo::Base(base) = acao {
+                    let atual = match tabela {
+                        Tabela::Necessidades => &mut self.base_nec,
+                        Tabela::Produtos => &mut self.base_prod,
+                    };
+                    if std::mem::replace(atual, base) != base {
+                        self.recalcular_venda_periodo(tabela);
+                        if tabela == Tabela::Necessidades {
+                            self.recalcular_simulacoes();
+                        }
+                    }
+                    return Task::none();
+                }
                 let aberto = self.calendario.filter(|c| c.tabela == tabela);
                 let novo = match acao {
+                    AcaoPeriodo::Base(_) => return Task::none(),
                     AcaoPeriodo::Calendario(ponta) => {
                         self.calendario = match aberto {
                             Some(c) if c.ponta == ponta => None,
@@ -2391,13 +2411,13 @@ impl App {
 
     /// Refaz o consumo no período da tabela: mudaram os dados ou o período.
     fn recalcular_venda_periodo(&mut self, tabela: Tabela) {
-        let periodo = match tabela {
-            Tabela::Necessidades => self.periodo_nec,
-            Tabela::Produtos => self.periodo_prod,
+        let (periodo, base) = match tabela {
+            Tabela::Necessidades => (self.periodo_nec, self.base_nec),
+            Tabela::Produtos => (self.periodo_prod, self.base_prod),
         };
         let mapa = match &self.analise {
             Some(a) => a.vendas_concluidas.as_deref().map_or_else(ConsumoPeriodo::default, |v| {
-                consumo::consumo_por_periodo(v, a.composicoes.as_ref(), &self.locais, periodo)
+                consumo::consumo_por_periodo(v, a.composicoes.as_ref(), &self.locais, periodo, base)
             }),
             None => ConsumoPeriodo::default(),
         };
@@ -3337,9 +3357,9 @@ impl App {
 
     /// Parte "Venda por Período" do painel de filtro: as duas datas, com calendário, e atalhos.
     fn view_periodo<'a>(&'a self, a: &'a Analise, tabela: Tabela) -> Element<'a, Message> {
-        let periodo = match tabela {
-            Tabela::Necessidades => self.periodo_nec,
-            Tabela::Produtos => self.periodo_prod,
+        let (periodo, base) = match tabela {
+            Tabela::Necessidades => (self.periodo_nec, self.base_nec),
+            Tabela::Produtos => (self.periodo_prod, self.base_prod),
         };
         let aberto = self.calendario.filter(|c| c.tabela == tabela);
         let acao = move |acao: AcaoPeriodo| Message::Periodo(tabela, acao);
@@ -3354,6 +3374,18 @@ impl App {
             ]
             .spacing(4)
             .width(Fill)
+        };
+        let bases = row(BaseData::TODAS.iter().map(|&b| {
+            button(text(b.rotulo()).size(12))
+                .padding([2, 8])
+                .style(if b == base { button::primary } else { button::secondary })
+                .on_press(acao(AcaoPeriodo::Base(b)))
+                .into()
+        }))
+        .spacing(6);
+        let explicacao = match base {
+            BaseData::Entrega => "Pedidos de venda concluídos com data de entrega no período (sem data de entrega, vale a data da venda).",
+            BaseData::Venda => "Pedidos de venda concluídos com data da venda no período.",
         };
         let datas = row![campo("De", Ponta::Inicio, periodo.de), campo("Até", Ponta::Fim, periodo.ate)].spacing(8);
         let atalhos = iced::widget::Row::with_children(Atalho::TODOS.iter().map(|&at| {
@@ -3370,9 +3402,10 @@ impl App {
 
         let mut col = column![
             text("Venda por Período").size(14).font(NEGRITO),
-            text("Pedidos de venda concluídos com data da venda no período. Itens que entram na composição de outros somam o consumo de tudo que os usa, em todos os níveis.")
+            text(format!("{explicacao} Itens que entram na composição de outros somam o consumo de tudo que os usa, em todos os níveis."))
                 .size(12)
                 .style(text::secondary),
+            column![text("Período pela").size(12).style(text::secondary), bases].spacing(4),
             datas,
         ]
         .spacing(8);
@@ -3392,7 +3425,7 @@ impl App {
         let resumo = match &a.vendas_concluidas {
             None => text("O servidor ainda não guarda os pedidos concluídos: atualize o servidor.").size(12).style(text::warning),
             Some(v) => {
-                let n = v.iter().filter(|v| v.dt_venda.is_some_and(|d| periodo.contem(d))).count();
+                let n = v.iter().filter(|v| base.data(v).is_some_and(|d| periodo.contem(d))).count();
                 text(format!("{n} pedidos concluídos de {}.", periodo.texto())).size(12).style(text::secondary)
             }
         };
