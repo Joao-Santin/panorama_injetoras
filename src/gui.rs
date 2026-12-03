@@ -39,6 +39,7 @@ use crate::{
     notificacoes::{self, Aviso, EstadoSync},
     parcial::{self, Campos, Confirmacao, Grupo, Lancamento},
     perfis::{self, Perfil, Visao},
+    qualidade::{self, Qualidade},
     seletor_cor::{Hsv, Seletor},
     simulacao::{self, Simulacao, Simulado},
     trello::{self, Etapa, Situacao, Situacoes},
@@ -76,12 +77,15 @@ pub enum Aba {
     Ops,
     Alertas,
     Produtos,
+    /// Não depende dos dados do eGestor: abre mesmo sem coleta.
+    Qualidade,
     Configuracoes,
 }
 
 impl Aba {
-    /// Abas de dados, na ordem em que aparecem.
-    const DE_DADOS: [Aba; 6] = [Self::Resumo, Self::Necessidades, Self::MaoDeObra, Self::Ops, Self::Alertas, Self::Produtos];
+    /// Abas liberáveis por conta, na ordem em que aparecem.
+    const DE_DADOS: [Aba; 7] =
+        [Self::Resumo, Self::Necessidades, Self::MaoDeObra, Self::Ops, Self::Alertas, Self::Produtos, Self::Qualidade];
 
     /// Nome da tela nas permissões (`conta::TELAS`). Configurações é de todos.
     fn tela(self) -> Option<&'static str> {
@@ -92,6 +96,7 @@ impl Aba {
             Self::Ops => "ops",
             Self::Alertas => "alertas",
             Self::Produtos => "produtos",
+            Self::Qualidade => "qualidade",
             Self::Configuracoes => return None,
         })
     }
@@ -376,6 +381,8 @@ type Envio = (Pedido, oneshot::Sender<Result<Resposta, String>>);
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Aba Qualidade (as mensagens dela ficam em `qualidade`).
+    Qualidade(qualidade::Msg),
     Atualizar,
     AtualizarTrello,
     /// Resposta ao pedido de sincronização feito ao servidor.
@@ -854,6 +861,8 @@ pub struct App {
     ent_status: Option<(bool, String)>,
     /// Todas as contas (subtela Permissões; só o administrador).
     contas: Vec<Conta>,
+    /// Aba Qualidade.
+    qualidade: Qualidade,
     contas_erro: Option<String>,
     /// Conta esperando a confirmação de "Excluir".
     excluir_conta: Option<i64>,
@@ -1114,6 +1123,7 @@ impl App {
             ent_enviando: false,
             ent_status: None,
             contas: Vec::new(),
+            qualidade: Qualidade::default(),
             contas_erro: None,
             excluir_conta: None,
             ip_local: config::ip_local(),
@@ -1266,8 +1276,12 @@ impl App {
                 if self.aba_permitida(a) {
                     self.aba = a;
                 }
+                if self.aba == Aba::Qualidade {
+                    return qualidade::carregar().map(Message::Qualidade);
+                }
                 return self.recarregar_config_visivel();
             }
+            Message::Qualidade(m) => return self.qualidade.update(m).map(Message::Qualidade),
             Message::BuscaNec(s) => self.busca_nec = s,
             Message::SoFaltas(b) => self.so_faltas = b,
             // Escolher a ordem na lista desfaz a ordenação pelo cabeçalho.
@@ -2283,6 +2297,7 @@ impl App {
                     carregar_perfis(Tabela::Necessidades),
                     carregar_perfis(Tabela::Produtos),
                     carregar_simulacoes(),
+                    qualidade::carregar().map(Message::Qualidade),
                     carregar_parciais(),
                     self.recarregar_config_visivel(),
                 ])
@@ -2326,6 +2341,7 @@ impl App {
                 // A mesma conta mudou um perfil em outro computador.
                 "perfis" => Task::batch([carregar_perfis(Tabela::Necessidades), carregar_perfis(Tabela::Produtos)]),
                 "simulacoes" => carregar_simulacoes(),
+                "dados_op" => qualidade::carregar().map(Message::Qualidade),
                 "parciais" => Task::batch([carregar_parciais(), self.carregar_confirmacoes()]),
                 "historico" if self.aba == Aba::Configuracoes && self.cfg_sub == SubConfig::Historico => {
                     Task::batch([self.carregar_historico(false), carregar_usuarios_hist()])
@@ -2464,6 +2480,7 @@ impl App {
         }
         let corpo: Element<'_, Message> = match &self.analise {
             _ if self.aba == Aba::Configuracoes => self.view_configuracoes(),
+            _ if self.aba == Aba::Qualidade => self.view_qualidade(),
             None if self.coletando.is_some() => {
                 center(text("Coletando dados do eGestor... (leva cerca de 1 minuto por causa do limite da API)").size(16))
                     .into()
@@ -2484,7 +2501,7 @@ impl App {
                 Aba::Ops => self.view_ops(a),
                 Aba::Alertas => self.view_alertas(a),
                 Aba::Produtos => self.view_produtos(a),
-                Aba::Configuracoes => unreachable!("tratada acima"),
+                Aba::Qualidade | Aba::Configuracoes => unreachable!("tratadas acima"),
             },
         };
 
@@ -2556,8 +2573,8 @@ impl App {
         self.contas.iter().filter(|c| !c.aprovado).count()
     }
 
-    /// Sem dados, só Resumo (a tela de "nenhum dado") e Configurações. Só as abas
-    /// que a conta pode abrir.
+    /// Sem dados, só Resumo (a tela de "nenhum dado"), Qualidade e Configurações. Só as
+    /// abas que a conta pode abrir.
     fn view_abas(&self, a: Option<&Analise>) -> Element<'_, Message> {
         let abas = match a {
             Some(a) => self.abas_com_dados(a),
@@ -2569,8 +2586,8 @@ impl App {
             n => format!("Configurações · {n} contas para autorizar"),
         };
         let mut r = row![].spacing(4);
-        let abas = abas.into_iter().filter(|(aba, _)| self.aba_permitida(*aba));
-        for (aba, rotulo) in abas.chain([(Aba::Configuracoes, configuracoes)]) {
+        let fixas = [(Aba::Qualidade, "Qualidade".to_string()), (Aba::Configuracoes, configuracoes)];
+        for (aba, rotulo) in abas.into_iter().chain(fixas).filter(|(aba, _)| self.aba_permitida(*aba)) {
             let estilo: EstiloBotao = if self.aba == aba { button::primary } else { button::text };
             r = r.push(button(text(rotulo).size(14)).padding([6, 14]).style(estilo).on_press(Message::Aba(aba)));
         }
@@ -2608,6 +2625,13 @@ impl App {
                 },
             ),
         ]
+    }
+
+    // ------------------------------------------------------ Qualidade ---
+
+    /// Tela Qualidade: liberada por conta em Configurações → Permissões.
+    fn view_qualidade(&self) -> Element<'_, Message> {
+        self.qualidade.view(self.analise.as_ref().map(|a| &a.produtos)).map(Message::Qualidade)
     }
 
     // -------------------------------------------------- Configurações ---

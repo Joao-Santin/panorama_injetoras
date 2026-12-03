@@ -1,0 +1,608 @@
+//! Aba Qualidade. Por enquanto uma subtela:
+//!
+//! - **Dados P/ OP** (`/api/panorama/dados-op` no servidor): para um ou mais
+//!   produtos (um "grupo"), o nível de criticidade (1 a 6), o tipo de volume (um
+//!   produto do cadastro, ex.: a caixa), a quantidade por volume e as atenções.
+//!   Cada produto fica em no máximo um registro. O terminal de operação lê esses
+//!   dados; só grava quem tem a tela Qualidade liberada.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use iced::{
+    Alignment::Center,
+    Element, Font,
+    Length::{Fill, FillPortion},
+    Task, font,
+    widget::{Column, button, column, container, row, scrollable, space, text, text_editor, text_input},
+};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    api::{ErroHttp, Servidor},
+    filtro::Busca,
+    fmt, historico,
+    modelo::Produto,
+};
+
+const NEGRITO: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
+const CAMINHO: &str = "/api/panorama/dados-op";
+/// Resultados mostrados na busca de itens e na de tipo de volume.
+const MAX_ITENS_BUSCA: usize = 60;
+const MAX_VOLUMES_BUSCA: usize = 8;
+/// Itens mostrados por registro na lista (o resto vira "+N").
+const MAX_ITENS_CARTAO: usize = 8;
+pub const NIVEIS: std::ops::RangeInclusive<u8> = 1..=6;
+
+// ================================================================ dados ===
+
+/// Um registro de dados p/ OP, como o servidor devolve.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DadoOp {
+    pub id: i64,
+    pub produtos: Vec<i64>,
+    pub criticidade: u8,
+    pub tipo_volume: i64,
+    pub qtd_volume: f64,
+    #[serde(default)]
+    pub atencoes: String,
+    pub atualizado_em: String,
+    #[serde(default)]
+    pub atualizado_por: Option<String>,
+}
+
+/// O que se envia ao criar ou alterar.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Campos {
+    pub produtos: Vec<i64>,
+    pub criticidade: u8,
+    pub tipo_volume: i64,
+    pub qtd_volume: f64,
+    pub atencoes: String,
+}
+
+pub fn listar() -> Result<Vec<DadoOp>> {
+    Servidor::new()?.get(CAMINHO)
+}
+
+/// Cria (`id = None`) ou troca tudo do registro.
+pub fn gravar(id: Option<i64>, c: &Campos) -> Result<()> {
+    let srv = Servidor::new()?;
+    match id {
+        None => srv.enviar(Method::POST, CAMINHO, Some(c))?,
+        Some(id) => srv.enviar(Method::PUT, &format!("{CAMINHO}/{id}"), Some(c))?,
+    };
+    Ok(())
+}
+
+pub fn excluir(id: i64) -> Result<()> {
+    Servidor::new()?.enviar(Method::DELETE, &format!("{CAMINHO}/{id}"), None::<&()>)?;
+    Ok(())
+}
+
+/// "COD — Descrição" do produto, ou "Produto 123" se não está nos dados coletados.
+pub fn rotulo(produtos: Option<&HashMap<i64, Produto>>, cod: i64) -> String {
+    match produtos.and_then(|p| p.get(&cod)) {
+        Some(p) if !p.codigo_proprio.trim().is_empty() => format!("{} — {}", p.codigo_proprio.trim(), p.descricao),
+        Some(p) => p.descricao.clone(),
+        None => format!("Produto {cod}"),
+    }
+}
+
+/// Texto do histórico para `dado_op_criado`, `dado_op_alterado` e `dado_op_excluido`.
+pub fn descrever_mudanca(acao: &str, d: &Value, produtos: Option<&HashMap<i64, Produto>>) -> String {
+    let verbo = match acao {
+        "dado_op_criado" => "Criou",
+        "dado_op_alterado" => "Alterou",
+        _ => "Excluiu",
+    };
+    let itens: Vec<String> = d["produtos"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|c| rotulo(produtos, c)).collect();
+    let itens = match itens.len() {
+        0 => "?".to_string(),
+        1..=3 => itens.join(", "),
+        n => format!("{} e mais {}", itens[..3].join(", "), n - 3),
+    };
+    let crit = d["criticidade"].as_i64().map_or_else(String::new, |c| format!(" · criticidade {c}"));
+    let vol = match (d["tipo_volume"].as_i64(), d["qtd_volume"].as_f64()) {
+        (Some(v), Some(q)) => format!(" · {} por volume ({})", fmt::qtd(q), rotulo(produtos, v)),
+        _ => String::new(),
+    };
+    format!("{verbo} dados p/ OP de {itens}{crit}{vol}")
+}
+
+// =============================================================== estado ===
+
+/// Subtelas da aba Qualidade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sub {
+    #[default]
+    DadosOp,
+}
+
+/// Subsubtela "Criar Dado OP" / "Editar Dado OP".
+#[derive(Default)]
+pub struct Formulario {
+    /// `None` = registro novo.
+    id: Option<i64>,
+    /// Na ordem em que foram escolhidos.
+    itens: Vec<i64>,
+    busca_item: String,
+    criticidade: Option<u8>,
+    tipo_volume: Option<i64>,
+    busca_volume: String,
+    qtd_volume: String,
+    atencoes: text_editor::Content,
+    erro: Option<String>,
+}
+
+impl Formulario {
+    fn de(d: &DadoOp) -> Self {
+        Self {
+            id: Some(d.id),
+            itens: d.produtos.clone(),
+            criticidade: Some(d.criticidade),
+            tipo_volume: Some(d.tipo_volume),
+            qtd_volume: fmt::qtd(d.qtd_volume),
+            atencoes: text_editor::Content::with_text(&d.atencoes),
+            ..Self::default()
+        }
+    }
+
+    /// Os campos para enviar, ou o que falta preencher.
+    fn campos(&self) -> Result<Campos, &'static str> {
+        if self.itens.is_empty() {
+            return Err("Escolha pelo menos um item.");
+        }
+        let criticidade = self.criticidade.ok_or("Escolha o nível de criticidade.")?;
+        let tipo_volume = self.tipo_volume.ok_or("Escolha o tipo de volume.")?;
+        let qtd_volume = fmt::ler_qtd(&self.qtd_volume).ok_or("Digite a quantidade por volume (maior que zero).")?;
+        Ok(Campos {
+            produtos: self.itens.clone(),
+            criticidade,
+            tipo_volume,
+            qtd_volume,
+            atencoes: self.atencoes.text().trim().to_string(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Qualidade {
+    sub: Sub,
+    lista: Vec<DadoOp>,
+    carregado: bool,
+    erro: Option<String>,
+    busca: String,
+    form: Option<Formulario>,
+    /// Registro com a exclusão pedida (o segundo clique confirma).
+    excluir: Option<i64>,
+    gravando: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Sub(Sub),
+    Lista(Result<Vec<DadoOp>, String>),
+    Atualizar,
+    Busca(String),
+    Novo,
+    Editar(i64),
+    Voltar,
+    BuscaItem(String),
+    AdicionarItem(i64),
+    RemoverItem(i64),
+    Criticidade(u8),
+    BuscaVolume(String),
+    TipoVolume(Option<i64>),
+    QtdVolume(String),
+    Atencoes(text_editor::Action),
+    Salvar,
+    /// Pede (ou cancela, com `None`) a exclusão.
+    Excluir(Option<i64>),
+    ConfirmarExcluir(i64),
+    Gravado(Result<(), String>),
+}
+
+/// Roda `f` fora da interface; o erro do servidor vem só com a mensagem dele.
+fn em_segundo_plano<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static, msg: fn(Result<T, String>) -> Msg) -> Task<Msg> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let r = f().map_err(|e| match e.downcast_ref::<ErroHttp>() {
+            Some(h) => h.msg.clone(),
+            None => format!("{e:#}"),
+        });
+        let _ = tx.send(r);
+    });
+    Task::perform(rx, move |r| msg(r.unwrap_or_else(|_| Err("a tarefa foi interrompida".into()))))
+}
+
+pub fn carregar() -> Task<Msg> {
+    em_segundo_plano(listar, Msg::Lista)
+}
+
+/// Melhores produtos para a busca (mais parecidos primeiro), sem os de `fora`.
+fn buscar<'a>(produtos: &'a HashMap<i64, Produto>, texto: &str, max: usize, fora: impl Fn(i64) -> bool) -> Vec<&'a Produto> {
+    let busca = Busca::nova(texto);
+    if busca.vazia() {
+        return Vec::new();
+    }
+    let mut achados: Vec<(i64, &Produto)> = produtos
+        .values()
+        .filter(|p| !fora(p.codigo))
+        .filter_map(|p| busca.nota([p.codigo_proprio.as_str(), p.descricao.as_str()]).map(|n| (n, p)))
+        .collect();
+    achados.sort_by(|(na, a), (nb, b)| nb.cmp(na).then_with(|| a.descricao.cmp(&b.descricao)));
+    achados.into_iter().take(max).map(|(_, p)| p).collect()
+}
+
+impl Qualidade {
+    /// Registro em que o produto já está, se houver.
+    fn registro_do(&self, cod: i64) -> Option<i64> {
+        self.lista.iter().find(|d| d.produtos.contains(&cod)).map(|d| d.id)
+    }
+
+    pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::Sub(s) => self.sub = s,
+            Msg::Lista(Ok(lista)) => {
+                self.lista = lista;
+                self.carregado = true;
+                self.erro = None;
+            }
+            Msg::Lista(Err(e)) => self.erro = Some(format!("Não consegui ler os dados p/ OP: {e}")),
+            Msg::Atualizar => return carregar(),
+            Msg::Busca(s) => self.busca = s,
+            Msg::Novo => self.form = Some(Formulario::default()),
+            Msg::Editar(id) => self.form = self.lista.iter().find(|d| d.id == id).map(Formulario::de),
+            Msg::Voltar => self.form = None,
+            Msg::Excluir(pedido) => self.excluir = pedido,
+            Msg::ConfirmarExcluir(id) => {
+                self.excluir = None;
+                self.gravando = true;
+                return em_segundo_plano(move || excluir(id), Msg::Gravado);
+            }
+            Msg::Gravado(r) => {
+                self.gravando = false;
+                match r {
+                    Ok(()) => self.form = None,
+                    Err(e) => match &mut self.form {
+                        Some(f) => f.erro = Some(e),
+                        None => self.erro = Some(e),
+                    },
+                }
+                return carregar();
+            }
+            msg => {
+                let Some(f) = &mut self.form else { return Task::none() };
+                match msg {
+                    Msg::BuscaItem(s) => f.busca_item = s,
+                    Msg::AdicionarItem(cod) => {
+                        if !f.itens.contains(&cod) {
+                            f.itens.push(cod);
+                        }
+                    }
+                    Msg::RemoverItem(cod) => f.itens.retain(|&c| c != cod),
+                    Msg::Criticidade(n) => f.criticidade = Some(n),
+                    Msg::BuscaVolume(s) => f.busca_volume = s,
+                    Msg::TipoVolume(v) => {
+                        f.tipo_volume = v;
+                        f.busca_volume.clear();
+                    }
+                    Msg::QtdVolume(s) => f.qtd_volume = s,
+                    Msg::Atencoes(a) => f.atencoes.perform(a),
+                    Msg::Salvar => match f.campos() {
+                        Ok(c) => {
+                            f.erro = None;
+                            self.gravando = true;
+                            let id = f.id;
+                            return em_segundo_plano(move || gravar(id, &c), Msg::Gravado);
+                        }
+                        Err(e) => f.erro = Some(e.to_string()),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        Task::none()
+    }
+
+    // ============================================================= view ===
+
+    pub fn view<'a>(&'a self, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
+        let estilo = |s: Sub| if self.sub == s { button::secondary } else { button::text };
+        let subs = row![
+            button(text("Dados P/ OP").size(13)).padding([4, 12]).style(estilo(Sub::DadosOp)).on_press(Msg::Sub(Sub::DadosOp)),
+        ]
+        .spacing(4);
+        let corpo = match (self.sub, &self.form) {
+            (Sub::DadosOp, Some(f)) => self.view_form(f, produtos),
+            (Sub::DadosOp, None) => self.view_lista(produtos),
+        };
+        column![subs, corpo].spacing(12).into()
+    }
+
+    fn view_lista<'a>(&'a self, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
+        let mut col = column![
+            row![
+                text("Dados P/ OP").size(15).font(NEGRITO),
+                text_input("Buscar item...", &self.busca).on_input(Msg::Busca).size(13).width(320),
+                space::horizontal(),
+                button(text("Atualizar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Atualizar),
+                button(text("Criar Dado OP").size(13)).padding([4, 12]).style(button::primary).on_press(Msg::Novo),
+            ]
+            .spacing(10)
+            .align_y(Center),
+            text(
+                "Criticidade, tipo de volume, quantidade por volume e atenções das OPs de cada item. \
+                 Um registro pode valer para vários itens; cada item fica em um registro só."
+            )
+            .size(12)
+            .style(text::secondary),
+        ]
+        .spacing(8);
+        if let Some(e) = &self.erro {
+            col = col.push(text(e.as_str()).size(13).style(text::danger));
+        }
+        if produtos.is_none() {
+            col = col.push(
+                text("Sem dados do eGestor: os itens aparecem só pelo código. Clique em \"Atualizar do eGestor\".")
+                    .size(12)
+                    .style(text::warning),
+            );
+        }
+        if !self.carregado {
+            return col.push(text("Carregando...").size(13).style(text::secondary)).into();
+        }
+        if self.lista.is_empty() {
+            return col
+                .push(
+                    container(
+                        column![
+                            text("Nenhum dado p/ OP criado ainda.").size(14),
+                            button(text("Criar Dado OP").size(13)).style(button::primary).on_press(Msg::Novo),
+                        ]
+                        .spacing(10)
+                        .align_x(Center),
+                    )
+                    .center_x(Fill)
+                    .padding(30),
+                )
+                .into();
+        }
+
+        let busca = Busca::nova(&self.busca);
+        let mut cartoes = column![].spacing(8);
+        let mut algum = false;
+        for d in &self.lista {
+            let nomes: Vec<String> = d.produtos.iter().map(|&c| rotulo(produtos, c)).collect();
+            if busca.nota(nomes.iter().map(String::as_str)).is_none() {
+                continue;
+            }
+            algum = true;
+            cartoes = cartoes.push(self.view_cartao(d, nomes, produtos));
+        }
+        if !algum {
+            cartoes = cartoes.push(text("Nenhum registro com esse item.").size(13).style(text::secondary));
+        }
+        col.push(scrollable(cartoes.padding(iced::Padding::ZERO.right(16))).height(Fill)).into()
+    }
+
+    fn view_cartao<'a>(&'a self, d: &'a DadoOp, nomes: Vec<String>, produtos: Option<&HashMap<i64, Produto>>) -> Element<'a, Msg> {
+        let id = d.id;
+        let livre = !self.gravando;
+        let acoes = if self.excluir == Some(id) {
+            row![
+                text("Excluir este registro?").size(12),
+                button(text("Confirmar exclusão").size(12))
+                    .padding([4, 10])
+                    .style(button::danger)
+                    .on_press_maybe(livre.then_some(Msg::ConfirmarExcluir(id))),
+                button(text("Cancelar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(None)),
+            ]
+        } else {
+            row![
+                button(text("Editar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Editar(id)),
+                button(text("Excluir").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(Some(id))),
+            ]
+        }
+        .spacing(6)
+        .align_y(Center);
+
+        let n = d.produtos.len();
+        let topo = row![
+            container(text(format!("Criticidade {}", d.criticidade)).size(13).font(NEGRITO)).padding([2, 10]).style(container::bordered_box),
+            text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).size(13).style(text::secondary),
+            space::horizontal(),
+            acoes,
+        ]
+        .spacing(10)
+        .align_y(Center);
+
+        let mut itens = Column::new().spacing(2);
+        for nome in nomes.iter().take(MAX_ITENS_CARTAO) {
+            itens = itens.push(text(nome.clone()).size(13));
+        }
+        if n > MAX_ITENS_CARTAO {
+            itens = itens.push(text(format!("+ {} itens", n - MAX_ITENS_CARTAO)).size(12).style(text::secondary));
+        }
+
+        let volume = text(format!("Volume: {} · {} por volume", rotulo(produtos, d.tipo_volume), fmt::qtd(d.qtd_volume))).size(13);
+        let mut col = column![topo, itens, volume].spacing(6);
+        if !d.atencoes.is_empty() {
+            col = col.push(column![text("Atenções").size(12).font(NEGRITO), text(d.atencoes.as_str()).size(13)].spacing(2));
+        }
+        let quem = d.atualizado_por.as_deref().map_or_else(String::new, |u| format!(" por {u}"));
+        col = col.push(text(format!("Atualizado em {}{quem}", historico::hora_local(&d.atualizado_em))).size(11).style(text::secondary));
+        container(col).padding([10, 12]).width(Fill).style(container::rounded_box).into()
+    }
+
+    fn view_form<'a>(&'a self, f: &'a Formulario, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
+        let titulo = row![
+            button(text("← Voltar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Voltar),
+            text(if f.id.is_some() { "Editar Dado OP" } else { "Criar Dado OP" }).size(16).font(NEGRITO),
+        ]
+        .spacing(10)
+        .align_y(Center);
+
+        // ---- Itens
+        let mut escolhidos = Column::new().spacing(4);
+        if f.itens.is_empty() {
+            escolhidos = escolhidos.push(text("Nenhum item escolhido.").size(12).style(text::secondary));
+        }
+        for &cod in &f.itens {
+            escolhidos = escolhidos.push(
+                row![
+                    text(rotulo(produtos, cod)).size(13).width(Fill),
+                    button(text("Tirar").size(11)).padding([2, 8]).style(button::text).on_press(Msg::RemoverItem(cod)),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            );
+        }
+        let mut resultados = Column::new().spacing(2);
+        match produtos {
+            None => resultados = resultados.push(text("Sem dados do eGestor para buscar itens.").size(12).style(text::warning)),
+            Some(p) if !f.busca_item.trim().is_empty() => {
+                let achados = buscar(p, &f.busca_item, MAX_ITENS_BUSCA, |c| f.itens.contains(&c));
+                if achados.is_empty() {
+                    resultados = resultados.push(text("Nenhum item encontrado.").size(12).style(text::secondary));
+                }
+                for prod in achados {
+                    let cod = prod.codigo;
+                    let outro = self.registro_do(cod).filter(|&id| Some(id) != f.id);
+                    let mut linha = row![text(rotulo(produtos, cod)).size(13).width(Fill)].spacing(6).align_y(Center);
+                    if outro.is_some() {
+                        linha = linha.push(text("já tem dados p/ OP").size(11).style(text::secondary));
+                    }
+                    resultados = resultados.push(
+                        button(linha)
+                            .width(Fill)
+                            .padding([3, 8])
+                            .style(button::text)
+                            .on_press_maybe(outro.is_none().then_some(Msg::AdicionarItem(cod))),
+                    );
+                }
+            }
+            Some(_) => resultados = resultados.push(text("Digite para buscar e clique no item para adicionar.").size(12).style(text::secondary)),
+        }
+        let col_itens = column![
+            text(format!("Itens ({})", f.itens.len())).size(14).font(NEGRITO),
+            text("Todos os itens escolhidos recebem os mesmos dados.").size(12).style(text::secondary),
+            container(scrollable(escolhidos.padding(iced::Padding::ZERO.right(16))).height(FillPortion(2)))
+                .padding(8)
+                .style(container::bordered_box),
+            text_input("Buscar item por código ou descrição...", &f.busca_item).on_input(Msg::BuscaItem).size(13),
+            scrollable(resultados.padding(iced::Padding::ZERO.right(16))).height(FillPortion(3)),
+        ]
+        .spacing(8)
+        .width(FillPortion(3));
+
+        // ---- Dados
+        let mut niveis = row![].spacing(6);
+        for n in NIVEIS {
+            let estilo = if f.criticidade == Some(n) { button::primary } else { button::secondary };
+            niveis = niveis.push(button(text(n.to_string()).size(15).font(NEGRITO)).padding([6, 16]).style(estilo).on_press(Msg::Criticidade(n)));
+        }
+
+        let mut volume = Column::new().spacing(4);
+        match f.tipo_volume {
+            Some(v) => {
+                volume = volume.push(
+                    row![
+                        text(rotulo(produtos, v)).size(13).width(Fill),
+                        button(text("Trocar").size(11)).padding([2, 8]).style(button::text).on_press(Msg::TipoVolume(None)),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                );
+            }
+            None => {
+                volume = volume.push(text_input("Buscar produto do volume...", &f.busca_volume).on_input(Msg::BuscaVolume).size(13));
+                if let Some(p) = produtos {
+                    for prod in buscar(p, &f.busca_volume, MAX_VOLUMES_BUSCA, |_| false) {
+                        volume = volume.push(
+                            button(text(rotulo(produtos, prod.codigo)).size(13))
+                                .width(Fill)
+                                .padding([3, 8])
+                                .style(button::text)
+                                .on_press(Msg::TipoVolume(Some(prod.codigo))),
+                        );
+                    }
+                }
+            }
+        }
+
+        let campo = |rotulo: &'a str, conteudo: Element<'a, Msg>| column![text(rotulo).size(13).font(NEGRITO), conteudo].spacing(4);
+        let mut dados = column![
+            campo("1 · Nível de criticidade", niveis.into()),
+            campo("2 · Tipo de volume", volume.into()),
+            campo(
+                "3 · Quantidade por volume",
+                text_input("Ex.: 50", &f.qtd_volume).on_input(Msg::QtdVolume).on_submit(Msg::Salvar).size(13).width(160).into(),
+            ),
+            campo(
+                "4 · Atenções",
+                text_editor(&f.atencoes).placeholder("Cuidados para a produção destes itens...").on_action(Msg::Atencoes).size(13).height(140).into(),
+            ),
+        ]
+        .spacing(14);
+        if let Some(e) = &f.erro {
+            dados = dados.push(text(e.as_str()).size(13).style(text::danger));
+        }
+        dados = dados.push(
+            row![
+                button(text(if self.gravando { "Salvando..." } else { "Salvar" }).size(13))
+                    .padding([6, 16])
+                    .style(button::primary)
+                    .on_press_maybe((!self.gravando).then_some(Msg::Salvar)),
+                button(text("Cancelar").size(13)).padding([6, 16]).style(button::text).on_press(Msg::Voltar),
+            ]
+            .spacing(8),
+        );
+        let dados = scrollable(dados.padding(iced::Padding::ZERO.right(16))).width(FillPortion(2)).height(Fill);
+
+        column![titulo, row![col_itens, dados].spacing(24).height(Fill)].spacing(12).into()
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn le_o_registro_do_servidor() {
+        let d: DadoOp = serde_json::from_value(json!({
+            "id": 4, "produtos": [10, 11], "criticidade": 3, "tipo_volume": 99, "qtd_volume": 50.0,
+            "atencoes": "Rebarba", "criado_em": "2026-12-03T12:00:00Z", "atualizado_em": "2026-12-03T12:00:00Z",
+            "atualizado_por": null
+        }))
+        .unwrap();
+        assert_eq!((d.id, d.produtos.len(), d.criticidade, d.tipo_volume), (4, 2, 3, 99));
+    }
+
+    #[test]
+    fn formulario_confere_os_campos() {
+        let mut f = Formulario::default();
+        assert!(f.campos().is_err());
+        f.itens = vec![10];
+        f.criticidade = Some(2);
+        f.tipo_volume = Some(99);
+        f.qtd_volume = "abc".into();
+        assert!(f.campos().is_err());
+        f.qtd_volume = "1.000".into();
+        let c = f.campos().unwrap();
+        assert_eq!((c.qtd_volume, c.criticidade, c.atencoes.as_str()), (1000.0, 2, ""));
+    }
+
+    #[test]
+    fn descreve_no_historico() {
+        let d = json!({"produtos": [1, 2], "criticidade": 5, "tipo_volume": 9, "qtd_volume": 20.0});
+        assert_eq!(
+            descrever_mudanca("dado_op_criado", &d, None),
+            "Criou dados p/ OP de Produto 1, Produto 2 · criticidade 5 · 20 por volume (Produto 9)"
+        );
+    }
+}

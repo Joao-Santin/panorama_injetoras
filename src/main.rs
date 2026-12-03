@@ -41,6 +41,7 @@ mod notificacoes;
 mod ordenacao;
 mod parcial;
 mod perfis;
+mod qualidade;
 mod relatorio;
 mod seletor_cor;
 mod simulacao;

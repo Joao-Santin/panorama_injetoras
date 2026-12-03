@@ -22,13 +22,14 @@ use crate::{
 
 /// Telas que o administrador libera, com o nome mostrado. "Geral" (em
 /// Configurações) é de todos; "Permissões", só do administrador.
-pub const TELAS: [(&str, &str); 8] = [
+pub const TELAS: [(&str, &str); 9] = [
     ("resumo", "Resumo"),
     ("necessidades", "Necessidades"),
     ("mao_de_obra", "Mão de obra"),
     ("ops", "OPs em aberto"),
     ("alertas", "Alertas"),
     ("produtos", "Produtos"),
+    ("qualidade", "Qualidade"),
     ("historico", "Histórico"),
     ("ativos", "Usuários ativos"),
 ];

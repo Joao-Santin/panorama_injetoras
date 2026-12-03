@@ -117,6 +117,7 @@ pub fn descrever(r: &Registro, produtos: Option<&HashMap<i64, Produto>>) -> Stri
         "conta_excluida" => format!("Excluiu a conta {}", d["usuario"].as_str().unwrap_or("?")),
         "conta_alterada" => descrever_conta_alterada(d),
         "perfil_criado" | "perfil_atualizado" | "perfil_excluido" => crate::perfis::descrever_mudanca(&r.acao, d),
+        "dado_op_criado" | "dado_op_alterado" | "dado_op_excluido" => crate::qualidade::descrever_mudanca(&r.acao, d, produtos),
         outra => format!("{outra}: {d}"),
     }
 }
