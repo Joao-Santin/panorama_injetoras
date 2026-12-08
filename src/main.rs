@@ -24,6 +24,7 @@
 mod api;
 mod calculo;
 mod calendario;
+mod checklists;
 mod coleta;
 mod colunas;
 mod config;
@@ -46,6 +47,7 @@ mod relatorio;
 mod seletor_cor;
 mod simulacao;
 mod trello;
+mod versoes;
 
 use anyhow::Result;
 

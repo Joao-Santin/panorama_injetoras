@@ -118,6 +118,7 @@ pub fn descrever(r: &Registro, produtos: Option<&HashMap<i64, Produto>>) -> Stri
         "conta_alterada" => descrever_conta_alterada(d),
         "perfil_criado" | "perfil_atualizado" | "perfil_excluido" => crate::perfis::descrever_mudanca(&r.acao, d),
         "dado_op_criado" | "dado_op_alterado" | "dado_op_excluido" => crate::qualidade::descrever_mudanca(&r.acao, d, produtos),
+        "checklist_criada" | "checklist_alterada" | "checklist_excluida" => crate::checklists::descrever_mudanca(&r.acao, d),
         outra => format!("{outra}: {d}"),
     }
 }

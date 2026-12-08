@@ -1,10 +1,12 @@
-//! Aba Qualidade. Por enquanto uma subtela:
+//! Aba Qualidade. Subtelas:
 //!
 //! - **Dados P/ OP** (`/api/panorama/dados-op` no servidor): para um ou mais
-//!   produtos (um "grupo"), o nível de criticidade (1 a 6), o tipo de volume (um
-//!   produto do cadastro, ex.: a caixa), a quantidade por volume e as atenções.
+//!   produtos (um "grupo"), o nível de criticidade (1 a 6), a checklist de
+//!   criticidade, a checklist de setup, o tipo de volume (um produto do
+//!   cadastro, ex.: a caixa), a quantidade por volume e as atenções.
 //!   Cada produto fica em no máximo um registro. O terminal de operação lê esses
 //!   dados; só grava quem tem a tela Qualidade liberada.
+//! - **CheckLists Inspeção Qualidade**: modelos de checklist (ver `checklists`).
 
 use std::collections::HashMap;
 
@@ -14,7 +16,7 @@ use iced::{
     Element, Font,
     Length::{Fill, FillPortion},
     Task, font,
-    widget::{Column, button, column, container, row, scrollable, space, text, text_editor, text_input},
+    widget::{Column, button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input},
 };
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -22,12 +24,14 @@ use serde_json::Value;
 
 use crate::{
     api::{ErroHttp, Servidor},
+    checklists::{self, Checklists},
     filtro::Busca,
     fmt, historico,
     modelo::Produto,
+    versoes::{self, Versao, Visor},
 };
 
-const NEGRITO: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
+pub(crate) const NEGRITO: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
 const CAMINHO: &str = "/api/panorama/dados-op";
 /// Resultados mostrados na busca de itens e na de tipo de volume.
 const MAX_ITENS_BUSCA: usize = 60;
@@ -44,6 +48,10 @@ pub struct DadoOp {
     pub id: i64,
     pub produtos: Vec<i64>,
     pub criticidade: u8,
+    #[serde(default)]
+    pub checklist_criticidade: Option<i64>,
+    #[serde(default)]
+    pub checklist_setup: Option<i64>,
     pub tipo_volume: i64,
     pub qtd_volume: f64,
     #[serde(default)]
@@ -51,6 +59,9 @@ pub struct DadoOp {
     pub atualizado_em: String,
     #[serde(default)]
     pub atualizado_por: Option<String>,
+    /// 1, 2, 3... (ver `versoes`).
+    #[serde(default = "versoes::versao_padrao")]
+    pub versao: u32,
 }
 
 /// O que se envia ao criar ou alterar.
@@ -58,6 +69,8 @@ pub struct DadoOp {
 pub struct Campos {
     pub produtos: Vec<i64>,
     pub criticidade: u8,
+    pub checklist_criticidade: Option<i64>,
+    pub checklist_setup: Option<i64>,
     pub tipo_volume: i64,
     pub qtd_volume: f64,
     pub atencoes: String,
@@ -109,7 +122,8 @@ pub fn descrever_mudanca(acao: &str, d: &Value, produtos: Option<&HashMap<i64, P
         (Some(v), Some(q)) => format!(" · {} por volume ({})", fmt::qtd(q), rotulo(produtos, v)),
         _ => String::new(),
     };
-    format!("{verbo} dados p/ OP de {itens}{crit}{vol}")
+    let versao = d["versao"].as_u64().map_or_else(String::new, |v| format!(" · versão {}", versoes::rotulo(v as u32)));
+    format!("{verbo} dados p/ OP de {itens}{crit}{vol}{versao}")
 }
 
 // =============================================================== estado ===
@@ -119,6 +133,7 @@ pub fn descrever_mudanca(acao: &str, d: &Value, produtos: Option<&HashMap<i64, P
 pub enum Sub {
     #[default]
     DadosOp,
+    Checklists,
 }
 
 /// Subsubtela "Criar Dado OP" / "Editar Dado OP".
@@ -126,10 +141,14 @@ pub enum Sub {
 pub struct Formulario {
     /// `None` = registro novo.
     id: Option<i64>,
+    /// Versão do registro que está sendo editado.
+    versao: u32,
     /// Na ordem em que foram escolhidos.
     itens: Vec<i64>,
     busca_item: String,
     criticidade: Option<u8>,
+    checklist_criticidade: Option<i64>,
+    checklist_setup: Option<i64>,
     tipo_volume: Option<i64>,
     busca_volume: String,
     qtd_volume: String,
@@ -141,8 +160,11 @@ impl Formulario {
     fn de(d: &DadoOp) -> Self {
         Self {
             id: Some(d.id),
+            versao: d.versao,
             itens: d.produtos.clone(),
             criticidade: Some(d.criticidade),
+            checklist_criticidade: d.checklist_criticidade,
+            checklist_setup: d.checklist_setup,
             tipo_volume: Some(d.tipo_volume),
             qtd_volume: fmt::qtd(d.qtd_volume),
             atencoes: text_editor::Content::with_text(&d.atencoes),
@@ -161,6 +183,8 @@ impl Formulario {
         Ok(Campos {
             produtos: self.itens.clone(),
             criticidade,
+            checklist_criticidade: self.checklist_criticidade,
+            checklist_setup: self.checklist_setup,
             tipo_volume,
             qtd_volume,
             atencoes: self.atencoes.text().trim().to_string(),
@@ -171,11 +195,14 @@ impl Formulario {
 #[derive(Default)]
 pub struct Qualidade {
     sub: Sub,
+    checklists: Checklists,
     lista: Vec<DadoOp>,
     carregado: bool,
     erro: Option<String>,
     busca: String,
     form: Option<Formulario>,
+    /// Subsubtela "Versões" de um registro.
+    versoes: Option<Visor<DadoOp>>,
     /// Registro com a exclusão pedida (o segundo clique confirma).
     excluir: Option<i64>,
     gravando: bool,
@@ -184,16 +211,26 @@ pub struct Qualidade {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Sub(Sub),
+    /// Subtela "CheckLists Inspeção Qualidade".
+    Checklist(checklists::Msg),
+    /// Dados p/ OP (só eles).
     Lista(Result<Vec<DadoOp>, String>),
     Atualizar,
     Busca(String),
     Novo,
     Editar(i64),
     Voltar,
+    /// Abre as versões do registro.
+    Versoes(i64),
+    VersoesLidas(Result<Vec<Versao<DadoOp>>, String>),
+    VersaoEscolhida(usize),
+    FecharVersoes,
     BuscaItem(String),
     AdicionarItem(i64),
     RemoverItem(i64),
     Criticidade(u8),
+    ChecklistCriticidade(Option<i64>),
+    ChecklistSetup(Option<i64>),
     BuscaVolume(String),
     TipoVolume(Option<i64>),
     QtdVolume(String),
@@ -206,7 +243,10 @@ pub enum Msg {
 }
 
 /// Roda `f` fora da interface; o erro do servidor vem só com a mensagem dele.
-fn em_segundo_plano<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static, msg: fn(Result<T, String>) -> Msg) -> Task<Msg> {
+pub(crate) fn em_segundo_plano<T: Send + 'static, M: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+    msg: fn(Result<T, String>) -> M,
+) -> Task<M> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let r = f().map_err(|e| match e.downcast_ref::<ErroHttp>() {
@@ -218,8 +258,17 @@ fn em_segundo_plano<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 's
     Task::perform(rx, move |r| msg(r.unwrap_or_else(|_| Err("a tarefa foi interrompida".into()))))
 }
 
+/// Relê tudo da aba (ao abrir).
 pub fn carregar() -> Task<Msg> {
+    Task::batch([carregar_dados_op(), carregar_checklists()])
+}
+
+pub fn carregar_dados_op() -> Task<Msg> {
     em_segundo_plano(listar, Msg::Lista)
+}
+
+pub fn carregar_checklists() -> Task<Msg> {
+    checklists::carregar().map(Msg::Checklist)
 }
 
 /// Melhores produtos para a busca (mais parecidos primeiro), sem os de `fora`.
@@ -237,7 +286,44 @@ fn buscar<'a>(produtos: &'a HashMap<i64, Produto>, texto: &str, max: usize, fora
     achados.into_iter().take(max).map(|(_, p)| p).collect()
 }
 
+/// Opção dos seletores de checklist do formulário (`id = None` = nenhuma).
+#[derive(Debug, Clone, PartialEq)]
+struct OpcaoChecklist {
+    id: Option<i64>,
+    nome: String,
+}
+
+impl std::fmt::Display for OpcaoChecklist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.nome)
+    }
+}
+
 impl Qualidade {
+    /// Nome da checklist, ou "CheckList N" se ela não está na lista carregada.
+    fn nome_checklist(&self, id: i64) -> String {
+        self.checklists.lista().iter().find(|c| c.id == id).map_or_else(|| format!("CheckList {id}"), |c| c.nome.clone())
+    }
+
+    /// Seletor de checklist: "Nenhuma" e as checklists criadas.
+    fn seletor_checklist<'a>(&self, escolhida: Option<i64>, msg: fn(Option<i64>) -> Msg) -> Element<'a, Msg> {
+        let mut opcoes = vec![OpcaoChecklist { id: None, nome: "Nenhuma".into() }];
+        opcoes.extend(self.checklists.lista().iter().map(|c| OpcaoChecklist { id: Some(c.id), nome: c.nome.clone() }));
+        let atual = match escolhida {
+            None => opcoes[0].clone(),
+            Some(id) => opcoes
+                .iter()
+                .find(|o| o.id == Some(id))
+                .cloned()
+                .unwrap_or_else(|| OpcaoChecklist { id: Some(id), nome: self.nome_checklist(id) }),
+        };
+        let mut col = column![pick_list(opcoes, Some(atual), move |o: OpcaoChecklist| msg(o.id)).text_size(13).width(320)].spacing(4);
+        if self.checklists.lista().is_empty() {
+            col = col.push(text("Nenhuma checklist criada (subtela \"CheckLists Inspeção Qualidade\").").size(12).style(text::secondary));
+        }
+        col.into()
+    }
+
     /// Registro em que o produto já está, se houver.
     fn registro_do(&self, cod: i64) -> Option<i64> {
         self.lista.iter().find(|d| d.produtos.contains(&cod)).map(|d| d.id)
@@ -246,17 +332,33 @@ impl Qualidade {
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Sub(s) => self.sub = s,
+            Msg::Checklist(m) => return self.checklists.update(m).map(Msg::Checklist),
             Msg::Lista(Ok(lista)) => {
                 self.lista = lista;
                 self.carregado = true;
                 self.erro = None;
             }
             Msg::Lista(Err(e)) => self.erro = Some(format!("Não consegui ler os dados p/ OP: {e}")),
-            Msg::Atualizar => return carregar(),
+            Msg::Atualizar => return carregar_dados_op(),
             Msg::Busca(s) => self.busca = s,
             Msg::Novo => self.form = Some(Formulario::default()),
             Msg::Editar(id) => self.form = self.lista.iter().find(|d| d.id == id).map(Formulario::de),
             Msg::Voltar => self.form = None,
+            Msg::Versoes(id) => {
+                self.versoes = Some(Visor::novo(id));
+                return em_segundo_plano(move || versoes::listar(&format!("{CAMINHO}/{id}")), Msg::VersoesLidas);
+            }
+            Msg::VersoesLidas(r) => {
+                if let Some(v) = &mut self.versoes {
+                    v.carregou(r);
+                }
+            }
+            Msg::VersaoEscolhida(p) => {
+                if let Some(v) = &mut self.versoes {
+                    v.escolher(p);
+                }
+            }
+            Msg::FecharVersoes => self.versoes = None,
             Msg::Excluir(pedido) => self.excluir = pedido,
             Msg::ConfirmarExcluir(id) => {
                 self.excluir = None;
@@ -272,7 +374,7 @@ impl Qualidade {
                         None => self.erro = Some(e),
                     },
                 }
-                return carregar();
+                return carregar_dados_op();
             }
             msg => {
                 let Some(f) = &mut self.form else { return Task::none() };
@@ -285,6 +387,8 @@ impl Qualidade {
                     }
                     Msg::RemoverItem(cod) => f.itens.retain(|&c| c != cod),
                     Msg::Criticidade(n) => f.criticidade = Some(n),
+                    Msg::ChecklistCriticidade(c) => f.checklist_criticidade = c,
+                    Msg::ChecklistSetup(c) => f.checklist_setup = c,
                     Msg::BuscaVolume(s) => f.busca_volume = s,
                     Msg::TipoVolume(v) => {
                         f.tipo_volume = v;
@@ -314,11 +418,22 @@ impl Qualidade {
         let estilo = |s: Sub| if self.sub == s { button::secondary } else { button::text };
         let subs = row![
             button(text("Dados P/ OP").size(13)).padding([4, 12]).style(estilo(Sub::DadosOp)).on_press(Msg::Sub(Sub::DadosOp)),
+            button(text("CheckLists Inspeção Qualidade").size(13))
+                .padding([4, 12])
+                .style(estilo(Sub::Checklists))
+                .on_press(Msg::Sub(Sub::Checklists)),
         ]
         .spacing(4);
-        let corpo = match (self.sub, &self.form) {
-            (Sub::DadosOp, Some(f)) => self.view_form(f, produtos),
-            (Sub::DadosOp, None) => self.view_lista(produtos),
+        let corpo = match (self.sub, &self.versoes, &self.form) {
+            (Sub::DadosOp, Some(v), _) => v.view(
+                format!("Versões dos Dados OP #{}", v.id),
+                Msg::FecharVersoes,
+                Msg::VersaoEscolhida,
+                |d| self.view_detalhes(d, produtos, usize::MAX),
+            ),
+            (Sub::DadosOp, None, Some(f)) => self.view_form(f, produtos),
+            (Sub::DadosOp, None, None) => self.view_lista(produtos),
+            (Sub::Checklists, ..) => self.checklists.view().map(Msg::Checklist),
         };
         column![subs, corpo].spacing(12).into()
     }
@@ -381,7 +496,7 @@ impl Qualidade {
                 continue;
             }
             algum = true;
-            cartoes = cartoes.push(self.view_cartao(d, nomes, produtos));
+            cartoes = cartoes.push(self.view_cartao(d, produtos));
         }
         if !algum {
             cartoes = cartoes.push(text("Nenhum registro com esse item.").size(13).style(text::secondary));
@@ -389,7 +504,7 @@ impl Qualidade {
         col.push(scrollable(cartoes.padding(iced::Padding::ZERO.right(16))).height(Fill)).into()
     }
 
-    fn view_cartao<'a>(&'a self, d: &'a DadoOp, nomes: Vec<String>, produtos: Option<&HashMap<i64, Produto>>) -> Element<'a, Msg> {
+    fn view_cartao<'a>(&'a self, d: &'a DadoOp, produtos: Option<&HashMap<i64, Produto>>) -> Element<'a, Msg> {
         let id = d.id;
         let livre = !self.gravando;
         let acoes = if self.excluir == Some(id) {
@@ -404,44 +519,69 @@ impl Qualidade {
         } else {
             row![
                 button(text("Editar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Editar(id)),
+                button(text("Versões").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Versoes(id)),
                 button(text("Excluir").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(Some(id))),
             ]
         }
         .spacing(6)
         .align_y(Center);
 
-        let n = d.produtos.len();
         let topo = row![
-            container(text(format!("Criticidade {}", d.criticidade)).size(13).font(NEGRITO)).padding([2, 10]).style(container::bordered_box),
-            text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).size(13).style(text::secondary),
+            container(text(format!("Versão {}", versoes::rotulo(d.versao))).size(12)).padding([2, 8]).style(container::bordered_box),
             space::horizontal(),
             acoes,
         ]
         .spacing(10)
         .align_y(Center);
+        let quem = d.atualizado_por.as_deref().map_or_else(String::new, |u| format!(" por {u}"));
+        let col = column![
+            topo,
+            self.view_detalhes(d, produtos, MAX_ITENS_CARTAO),
+            text(format!("Atualizado em {}{quem}", historico::hora_local(&d.atualizado_em))).size(11).style(text::secondary),
+        ]
+        .spacing(6);
+        container(col).padding([10, 12]).width(Fill).style(container::rounded_box).into()
+    }
+
+    /// O conteúdo do registro, só para ler (no cartão e nas versões). Mostra até `max_itens` itens.
+    fn view_detalhes<'a>(&self, d: &'a DadoOp, produtos: Option<&HashMap<i64, Produto>>, max_itens: usize) -> Element<'a, Msg> {
+        let n = d.produtos.len();
+        let topo = row![
+            container(text(format!("Criticidade {}", d.criticidade)).size(13).font(NEGRITO)).padding([2, 10]).style(container::bordered_box),
+            text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).size(13).style(text::secondary),
+        ]
+        .spacing(10)
+        .align_y(Center);
 
         let mut itens = Column::new().spacing(2);
-        for nome in nomes.iter().take(MAX_ITENS_CARTAO) {
-            itens = itens.push(text(nome.clone()).size(13));
+        for &cod in d.produtos.iter().take(max_itens) {
+            itens = itens.push(text(rotulo(produtos, cod)).size(13));
         }
-        if n > MAX_ITENS_CARTAO {
-            itens = itens.push(text(format!("+ {} itens", n - MAX_ITENS_CARTAO)).size(12).style(text::secondary));
+        if n > max_itens {
+            itens = itens.push(text(format!("+ {} itens", n - max_itens)).size(12).style(text::secondary));
         }
 
         let volume = text(format!("Volume: {} · {} por volume", rotulo(produtos, d.tipo_volume), fmt::qtd(d.qtd_volume))).size(13);
-        let mut col = column![topo, itens, volume].spacing(6);
+        let nome = |c: Option<i64>| c.map_or_else(|| "nenhuma".to_string(), |id| self.nome_checklist(id));
+        let checklists =
+            text(format!("CheckList Criticidade: {} · CheckList Setup: {}", nome(d.checklist_criticidade), nome(d.checklist_setup))).size(13);
+        let mut col = column![topo, itens, volume, checklists].spacing(6);
         if !d.atencoes.is_empty() {
             col = col.push(column![text("Atenções").size(12).font(NEGRITO), text(d.atencoes.as_str()).size(13)].spacing(2));
         }
-        let quem = d.atualizado_por.as_deref().map_or_else(String::new, |u| format!(" por {u}"));
-        col = col.push(text(format!("Atualizado em {}{quem}", historico::hora_local(&d.atualizado_em))).size(11).style(text::secondary));
-        container(col).padding([10, 12]).width(Fill).style(container::rounded_box).into()
+        col.into()
     }
 
     fn view_form<'a>(&'a self, f: &'a Formulario, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
         let titulo = row![
             button(text("← Voltar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Voltar),
             text(if f.id.is_some() { "Editar Dado OP" } else { "Criar Dado OP" }).size(16).font(NEGRITO),
+            text(match f.id {
+                Some(_) => format!("versão {} · salvar com alterações cria a {}", versoes::rotulo(f.versao), versoes::rotulo(f.versao + 1)),
+                None => "será a versão 1.0".to_string(),
+            })
+            .size(12)
+            .style(text::secondary),
         ]
         .spacing(10)
         .align_y(Center);
@@ -536,14 +676,19 @@ impl Qualidade {
 
         let campo = |rotulo: &'a str, conteudo: Element<'a, Msg>| column![text(rotulo).size(13).font(NEGRITO), conteudo].spacing(4);
         let mut dados = column![
-            campo("1 · Nível de criticidade", niveis.into()),
-            campo("2 · Tipo de volume", volume.into()),
+            column![
+                campo("1 · Nível de criticidade", niveis.into()),
+                campo("CheckList Criticidade", self.seletor_checklist(f.checklist_criticidade, Msg::ChecklistCriticidade)),
+            ]
+            .spacing(10),
+            campo("2 · CheckList Setup", self.seletor_checklist(f.checklist_setup, Msg::ChecklistSetup)),
+            campo("3 · Tipo de volume", volume.into()),
             campo(
-                "3 · Quantidade por volume",
+                "4 · Quantidade por volume",
                 text_input("Ex.: 50", &f.qtd_volume).on_input(Msg::QtdVolume).on_submit(Msg::Salvar).size(13).width(160).into(),
             ),
             campo(
-                "4 · Atenções",
+                "5 · Atenções",
                 text_editor(&f.atencoes).placeholder("Cuidados para a produção destes itens...").on_action(Msg::Atencoes).size(13).height(140).into(),
             ),
         ]

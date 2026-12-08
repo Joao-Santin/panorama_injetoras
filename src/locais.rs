@@ -19,6 +19,8 @@ pub struct Local {
     pub nome: String,
     /// Código (eGestor) da cópia neste local.
     pub codigo: i64,
+    /// Código próprio da cópia (vazio se não tiver).
+    pub codigo_proprio: String,
     pub estoque: f64,
 }
 
@@ -82,7 +84,12 @@ pub fn agrupar(produtos: &HashMap<i64, Produto>) -> Locais {
             (alvo != p.codigo).then_some((nome, alvo))
         });
         if let Some((nome, alvo)) = alvo {
-            l.outros.entry(alvo).or_default().push(Local { nome: nome_do_local(nome), codigo: p.codigo, estoque: p.estoque });
+            l.outros.entry(alvo).or_default().push(Local {
+                nome: nome_do_local(nome),
+                codigo: p.codigo,
+                codigo_proprio: p.codigo_proprio.trim().to_string(),
+                estoque: p.estoque,
+            });
             l.copias.insert(p.codigo);
         }
     }
@@ -214,7 +221,7 @@ mod testes {
         let l = agrupar(&produtos);
         assert_eq!(l.copias, HashSet::from([633, 11, 620]), "também sem os dois-pontos");
         assert_eq!(l.total(&produtos[&25]), 16904.0);
-        assert_eq!(l.outros[&116], [Local { nome: "Almoxarifado".into(), codigo: 633, estoque: 3000.0 }]);
+        assert_eq!(l.outros[&116], [Local { nome: "Almoxarifado".into(), codigo: 633, codigo_proprio: "5100633".into(), estoque: 3000.0 }]);
         assert_eq!(l.total(&produtos[&116]), 3114.0);
         assert_eq!(l.total(&produtos[&84]), 5.0, "injetora não é local de outro produto");
         assert_eq!(l.codigos(&produtos[&10]).collect::<Vec<_>>(), [10, 11]);
@@ -236,7 +243,7 @@ mod testes {
         let produtos: HashMap<i64, Produto> = lista.into_iter().map(|p| (p.codigo, p)).collect();
         let l = agrupar(&produtos);
         assert_eq!(l.copias, HashSet::from([1921]), "o filho some, o pai fica; \"(Cod: ...)\" não é local");
-        assert_eq!(l.outros[&394], [Local { nome: "Transformação".into(), codigo: 1921, estoque: 5.0 }]);
+        assert_eq!(l.outros[&394], [Local { nome: "Transformação".into(), codigo: 1921, codigo_proprio: "2101921".into(), estoque: 5.0 }]);
         assert_eq!(l.total(&produtos[&394]), 15.0);
         // Vendas só no filho e OP só no pai: no pai juntado, os dois.
         let vendas = HashMap::from([(1921, 300_000.0)]);

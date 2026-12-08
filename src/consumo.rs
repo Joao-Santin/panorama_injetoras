@@ -352,7 +352,7 @@ mod testes {
         const COPIA: i64 = 9000016;
         let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 0.0)])]);
         let mut locais = Locais::default();
-        locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Almoxarifado".into(), codigo: COPIA, estoque: 0.0 }]);
+        locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Almoxarifado".into(), codigo: COPIA, codigo_proprio: String::new(), estoque: 0.0 }]);
         locais.copias.insert(COPIA);
         let vendas = [venda(1, 3, &[(COPIA, 4.0), (BOMBA, 1.0)])];
         let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);
@@ -374,7 +374,7 @@ mod testes {
             (FILTRO, &[(BICO, 1.0, 0.0)]),
         ]);
         let mut locais = Locais::default();
-        let local = |codigo| crate::locais::Local { nome: "Transformação".into(), codigo, estoque: 0.0 };
+        let local = |codigo| crate::locais::Local { nome: "Transformação".into(), codigo, codigo_proprio: String::new(), estoque: 0.0 };
         locais.outros.insert(BOMBA, vec![local(KIT), local(FORA)]);
         locais.copias.extend([KIT, FORA]);
         let vendas = [venda(1, 3, &[(BOMBA, 960.0), (KIT, 1170.0), (FORA, 180.0), (FILTRO, 5.0)])];
@@ -396,7 +396,7 @@ mod testes {
         const EMBOLO: i64 = 4000017;
         let comp = composicoes(&[(KIT, &[(BOMBA, 1.0, 0.0)]), (BOMBA, &[(EMBOLO, 1.0, 0.0)])]);
         let mut locais = Locais::default();
-        locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Transformação".into(), codigo: KIT, estoque: 0.0 }]);
+        locais.outros.insert(BOMBA, vec![crate::locais::Local { nome: "Transformação".into(), codigo: KIT, codigo_proprio: String::new(), estoque: 0.0 }]);
         locais.copias.insert(KIT);
         let vendas = [venda(1, 3, &[(KIT, 853.0), (BOMBA, 600.0)])];
         let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);

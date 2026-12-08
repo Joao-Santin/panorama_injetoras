@@ -2341,7 +2341,8 @@ impl App {
                 // A mesma conta mudou um perfil em outro computador.
                 "perfis" => Task::batch([carregar_perfis(Tabela::Necessidades), carregar_perfis(Tabela::Produtos)]),
                 "simulacoes" => carregar_simulacoes(),
-                "dados_op" => qualidade::carregar().map(Message::Qualidade),
+                "dados_op" => qualidade::carregar_dados_op().map(Message::Qualidade),
+                "checklists" => qualidade::carregar_checklists().map(Message::Qualidade),
                 "parciais" => Task::batch([carregar_parciais(), self.carregar_confirmacoes()]),
                 "historico" if self.aba == Aba::Configuracoes && self.cfg_sub == SubConfig::Historico => {
                     Task::batch([self.carregar_historico(false), carregar_usuarios_hist()])
@@ -5308,7 +5309,8 @@ fn celula_saldo<'a>(saldo: f64) -> iced::widget::Text<'a> {
 }
 
 /// Estoque do item. Com os locais juntados e o item tendo cópias, mostra cada local
-/// e o total: "Produção: 114", "Almoxarifado: 3.000", "Total: 3.114".
+/// (com o código próprio da cópia) e o total: "Produção: 114", "Almoxarifado (5100633): 3.000",
+/// "Total: 3.114".
 fn celula_estoque_locais<'a>(locais: Option<&'a Locais>, codigo: i64, producao: f64, total: f64) -> Element<'a, Message> {
     let valor = |v: f64| cel(fmt::estoque(v)).style(if v < 0.0 { text::danger } else { sem_cor });
     let Some(outros) = locais.and_then(|l| l.outros.get(&codigo)) else {
@@ -5317,7 +5319,8 @@ fn celula_estoque_locais<'a>(locais: Option<&'a Locais>, codigo: i64, producao: 
     let linha = |nome: &str, v: f64| row![cel(format!("{nome}:")).style(text::secondary), valor(v)].spacing(4);
     let mut col = column![linha(locais::PRODUCAO, producao)].align_x(Right);
     for l in outros {
-        col = col.push(linha(&l.nome, l.estoque));
+        let nome = if l.codigo_proprio.is_empty() { l.nome.clone() } else { format!("{} ({})", l.nome, l.codigo_proprio) };
+        col = col.push(linha(&nome, l.estoque));
     }
     col.push(row![cel("Total:").font(NEGRITO), valor(total).font(NEGRITO)].spacing(4)).into()
 }
