@@ -22,6 +22,7 @@
 //! do executável e nas acima. Variáveis já definidas no sistema têm prioridade.
 
 mod api;
+mod area_trabalho;
 mod calculo;
 mod calendario;
 mod checklists;
@@ -36,6 +37,7 @@ mod fmt;
 mod formula;
 mod gui;
 mod historico;
+mod janelas;
 mod locais;
 mod modelo;
 mod notificacoes;

@@ -11,7 +11,7 @@ use iced::{
     Alignment::Center,
     Element, Font,
     Length::{Fill, FillPortion},
-    Subscription, Task, Theme, font,
+    Size, Subscription, Task, Theme, font,
     alignment::Horizontal::{self, Left, Right},
     widget::{
         Column, button, canvas, center, checkbox, column, container, operation, pick_list, progress_bar, row, rule, scrollable,
@@ -21,6 +21,7 @@ use iced::{
 
 use crate::{
     api::{self, Servidor},
+    area_trabalho::{AreaDeTrabalho, JanelaVista},
     calculo::{self, Alerta, Necessidade, Resultado},
     calendario,
     coleta::{self, Analise, DadosBrutos, Progresso},
@@ -34,6 +35,7 @@ use crate::{
     filtro::{self, AcaoFiltro, Busca, Filtro, Opcao, TipoUso},
     fmt,
     historico::{self, ClienteAtivo, Registro},
+    janelas::{self, Area, Janela, Retangulo},
     locais::{self, Locais},
     modelo::{ItemComposicao, ItemOp, ItemVenda, Op, Produto},
     notificacoes::{self, Aviso, EstadoSync},
@@ -86,6 +88,31 @@ impl Aba {
     /// Abas liberáveis por conta, na ordem em que aparecem.
     const DE_DADOS: [Aba; 7] =
         [Self::Resumo, Self::Necessidades, Self::MaoDeObra, Self::Ops, Self::Alertas, Self::Produtos, Self::Qualidade];
+
+    /// Todas, na ordem da barra de janelas.
+    const TODAS: [Aba; 8] = [
+        Self::Resumo,
+        Self::Necessidades,
+        Self::MaoDeObra,
+        Self::Ops,
+        Self::Alertas,
+        Self::Produtos,
+        Self::Qualidade,
+        Self::Configuracoes,
+    ];
+
+    /// Como a janela da aba é guardada na área de trabalho.
+    fn id(self) -> &'static str {
+        self.tela().unwrap_or("configuracoes")
+    }
+
+    fn de_id(id: &str) -> Option<Aba> {
+        Self::TODAS.into_iter().find(|a| a.id() == id)
+    }
+
+    fn nome(self) -> &'static str {
+        self.tela().map_or("Configurações", conta::nome_da_tela)
+    }
 
     /// Nome da tela nas permissões (`conta::TELAS`). Configurações é de todos.
     fn tela(self) -> Option<&'static str> {
@@ -366,6 +393,8 @@ pub enum Pedido {
     ExcluirSimulacao(u64),
     /// `None` apaga o lançamento.
     Parcial(parcial::Chave, Vec<Grupo>),
+    /// As janelas abertas da conta.
+    AreaDeTrabalho(serde_json::Value),
 }
 
 #[derive(Debug, Clone)]
@@ -397,7 +426,24 @@ pub enum Message {
     /// Abre um link no navegador (ex.: o cartão da OP no Trello).
     AbrirLink(String),
     AlternarTema,
+    /// Mostra a aba na janela da frente (como trocar de aba).
     Aba(Aba),
+    /// Área de trabalho da conta lida do servidor (`None` = ela ainda não tem uma).
+    AreaLida(Result<Option<Area>, String>),
+    AreaGravada(Result<Resposta, String>),
+    /// Tamanho da área onde ficam as janelas.
+    AreaMedida(Size),
+    JanelaFocar(u64),
+    /// Terminou de arrastar ou de mudar o tamanho.
+    JanelaMudou(u64, Retangulo),
+    JanelaMaximizar(u64),
+    JanelaFechar(u64),
+    /// Cria uma janela vazia na frente; a tela dela se escolhe na barra.
+    CriarJanela,
+    /// Liga/desliga o "Magnetizar Janelas".
+    AlternarMagnetizar,
+    /// Soltou a janela numa borda com "Magnetizar Janelas" ligado.
+    JanelaEncaixar(u64, janelas::Encaixe),
     BuscaNec(String),
     SoFaltas(bool),
     OrdemNec(OrdemNec),
@@ -760,7 +806,13 @@ pub struct App {
     status: Option<(bool, String)>,
     ultimo_excel: Option<PathBuf>,
     escuro: bool,
-    aba: Aba,
+    /// Janelas abertas da conta. `None` = ainda lendo do servidor.
+    area: Option<Area>,
+    /// A área foi lida do servidor: mudanças nas janelas são gravadas lá. Se a
+    /// leitura falhou, as janelas funcionam, mas não são gravadas (para não
+    /// apagar a área guardada com a padrão).
+    area_gravavel: bool,
+    area_medida: Option<Size>,
     busca_nec: String,
     so_faltas: bool,
     ordem_nec: OrdemNec,
@@ -1033,6 +1085,9 @@ fn gravar_no_servidor(srv: &Servidor, pedido: Pedido) -> anyhow::Result<Resposta
             srv.enviar(Method::PUT, "/api/panorama/parciais", Some(&Lancamento::novo(chave, grupos)))?;
             return Ok(Resposta::Parcial(chave.0));
         }
+        Pedido::AreaDeTrabalho(area) => {
+            srv.enviar(Method::PUT, janelas::CAMINHO, Some(&area))?;
+        }
     }
     Ok(Resposta::Nada)
 }
@@ -1049,7 +1104,9 @@ impl App {
             status: None,
             ultimo_excel: None,
             escuro: true,
-            aba: Aba::Resumo,
+            area: None,
+            area_gravavel: false,
+            area_medida: None,
             busca_nec: String::new(),
             so_faltas: false,
             ordem_nec: OrdemNec::PADRAO,
@@ -1273,13 +1330,62 @@ impl App {
             }
             Message::AlternarTema => self.escuro = !self.escuro,
             Message::Aba(a) => {
-                if self.aba_permitida(a) {
-                    self.aba = a;
+                if !self.aba_permitida(a) {
+                    return Task::none();
                 }
-                if self.aba == Aba::Qualidade {
-                    return qualidade::carregar().map(Message::Qualidade);
+                let gravar = self.escolher_tela(a);
+                // Como antes ao trocar de aba: relê o que não vem pelos avisos.
+                let recarga = match a {
+                    Aba::Qualidade => qualidade::carregar().map(Message::Qualidade),
+                    Aba::Configuracoes => self.recarregar_config_visivel(),
+                    _ => Task::none(),
+                };
+                return Task::batch([gravar, recarga]);
+            }
+            Message::AreaLida(r) => return self.area_lida(r),
+            Message::AreaGravada(Ok(_)) => {}
+            Message::AreaGravada(Err(e)) => {
+                self.status = Some((true, format!("Não consegui gravar as suas janelas no servidor: {e}")));
+            }
+            Message::AreaMedida(s) => self.area_medida = Some(s),
+            Message::JanelaFocar(id) => {
+                if self.area.as_mut().is_some_and(|a| a.trazer_para_frente(id)) {
+                    return self.gravar_area();
                 }
-                return self.recarregar_config_visivel();
+            }
+            Message::JanelaMudou(id, ret) => {
+                let medida = self.area_medida;
+                if self.area.as_mut().is_some_and(|a| a.mover(id, ret, medida)) {
+                    return self.gravar_area();
+                }
+            }
+            Message::JanelaMaximizar(id) => {
+                if self.area.as_mut().is_some_and(|a| a.alternar_maximizada(id)) {
+                    return self.gravar_area();
+                }
+            }
+            Message::JanelaFechar(id) => {
+                if self.area.as_mut().is_some_and(|a| a.fechar(id)) {
+                    return self.gravar_area();
+                }
+            }
+            Message::AlternarMagnetizar => {
+                if let Some(a) = self.area.as_mut() {
+                    a.magnetizar = !a.magnetizar;
+                    return self.gravar_area();
+                }
+            }
+            Message::JanelaEncaixar(id, e) => {
+                if self.area.as_mut().is_some_and(|a| a.encaixar(id, e)) {
+                    return self.gravar_area();
+                }
+            }
+            Message::CriarJanela => {
+                let medida = self.area_medida;
+                if let Some(a) = self.area.as_mut() {
+                    a.criar(None, medida);
+                    return self.gravar_area();
+                }
             }
             Message::Qualidade(m) => return self.qualidade.update(m).map(Message::Qualidade),
             Message::BuscaNec(s) => self.busca_nec = s,
@@ -1654,7 +1760,7 @@ impl App {
             Message::FecharMaterial => self.material_sel = None,
             Message::VerMaterial(c) => {
                 self.material_sel = Some(c);
-                self.aba = Aba::Necessidades;
+                return self.ir_para(Aba::Necessidades);
             }
             Message::BuscaOp(s) => self.busca_op = s,
             Message::SoOpsComFalta(b) => self.so_ops_falta = b,
@@ -1665,8 +1771,7 @@ impl App {
             }
             Message::VerOp(c) => {
                 self.op_sel = Some(c);
-                self.aba = Aba::Ops;
-                return self.carregar_confirmacoes();
+                return Task::batch([self.ir_para(Aba::Ops), self.carregar_confirmacoes()]);
             }
             Message::VolTotal(chave, i, s) => {
                 if let Some(g) = self.campos_editados(chave).grupos.get_mut(i) {
@@ -1913,7 +2018,7 @@ impl App {
 
     /// Recarrega o histórico ou os usuários ativos, se estiverem na tela.
     fn recarregar_config_visivel(&mut self) -> Task<Message> {
-        if self.aba != Aba::Configuracoes {
+        if !self.aberta(Aba::Configuracoes) {
             return Task::none();
         }
         match self.cfg_sub {
@@ -1942,14 +2047,83 @@ impl App {
         }
     }
 
-    /// Se a aba (ou a subtela) aberta deixou de ser permitida, vai para a primeira que é.
-    fn ajustar_aba(&mut self) {
-        if !self.aba_permitida(self.aba) {
-            self.aba = Aba::DE_DADOS.into_iter().find(|&a| self.aba_permitida(a)).unwrap_or(Aba::Configuracoes);
-        }
+    /// Fecha as janelas das abas que deixaram de ser permitidas e, se a subtela de
+    /// Configurações deixou de ser, volta para Geral.
+    fn ajustar_aba(&mut self) -> Task<Message> {
         if !self.sub_permitida(self.cfg_sub) {
             self.cfg_sub = SubConfig::Geral;
         }
+        let permitidas: Vec<&str> = Aba::TODAS.into_iter().filter(|&a| self.aba_permitida(a)).map(Aba::id).collect();
+        if self.area.as_mut().is_some_and(|a| a.manter(|t| permitidas.contains(&t))) {
+            return self.gravar_area();
+        }
+        Task::none()
+    }
+
+    // ------------------------------------------------------ janelas ---
+
+    /// Alguma janela mostra a aba?
+    fn aberta(&self, aba: Aba) -> bool {
+        self.area.as_ref().is_some_and(|a| a.mostra(aba.id()))
+    }
+
+    /// Troca a tela da janela da frente pela aba.
+    fn escolher_tela(&mut self, aba: Aba) -> Task<Message> {
+        let medida = self.area_medida;
+        self.mudar_area(|a| a.escolher_tela(aba.id(), medida), aba)
+    }
+
+    /// Leva até a aba: a janela que já a mostra vem para a frente; se nenhuma
+    /// mostra, a da frente passa a mostrar.
+    fn ir_para(&mut self, aba: Aba) -> Task<Message> {
+        let medida = self.area_medida;
+        self.mudar_area(|a| a.ir_para(aba.id(), medida), aba)
+    }
+
+    fn mudar_area(&mut self, f: impl FnOnce(&mut Area) -> bool, aba: Aba) -> Task<Message> {
+        if !self.aba_permitida(aba) {
+            return Task::none();
+        }
+        if self.area.as_mut().is_some_and(f) { self.gravar_area() } else { Task::none() }
+    }
+
+    /// Grava as janelas no servidor (na fila do gravador, na ordem das mudanças).
+    fn gravar_area(&self) -> Task<Message> {
+        let Some(area) = self.area.as_ref().filter(|_| self.area_gravavel) else { return Task::none() };
+        let Ok(v) = serde_json::to_value(area) else { return Task::none() };
+        let (tx, rx) = oneshot::channel();
+        if self.gravador.send((Pedido::AreaDeTrabalho(v), tx)).is_err() {
+            return Task::done(Message::AreaGravada(Err("a gravação no servidor parou; feche e abra o programa".into())));
+        }
+        Task::perform(rx, |r| Message::AreaGravada(r.unwrap_or_else(|_| Err("a gravação foi interrompida".into()))))
+    }
+
+    /// Chegou a área de trabalho da conta: abre as janelas como estavam e lê o que
+    /// elas mostram e não vem pelos avisos (Qualidade, Configurações).
+    fn area_lida(&mut self, r: Result<Option<Area>, String>) -> Task<Message> {
+        if self.conta.is_none() {
+            return Task::none();
+        }
+        let primeira = Aba::DE_DADOS.into_iter().find(|&a| self.aba_permitida(a)).unwrap_or(Aba::Configuracoes);
+        self.area_gravavel = r.is_ok();
+        self.area = Some(match r {
+            Ok(Some(a)) => a,
+            Ok(None) => Area::padrao(primeira.id()),
+            Err(e) => {
+                self.status = Some((
+                    true,
+                    format!("Não consegui ler as suas janelas do servidor ({e}); as mudanças nelas não serão gravadas."),
+                ));
+                Area::padrao(primeira.id())
+            }
+        });
+        let ajuste = self.ajustar_aba();
+        let qualidade = if self.aberta(Aba::Qualidade) {
+            qualidade::carregar().map(Message::Qualidade)
+        } else {
+            Task::none()
+        };
+        Task::batch([ajuste, qualidade, self.recarregar_config_visivel()])
     }
 
     /// Resposta da conferência da sessão (ao abrir, ao trocar de servidor ou
@@ -1981,17 +2155,25 @@ impl App {
         self.usuario = c.usuario.clone();
         let admin = c.admin;
         self.conta = Some(c);
+        let mut tarefas = vec![self.ajustar_aba()];
+        // As janelas são da conta: ao entrar, abre as que ela deixou abertas.
         if primeira_vez {
-            self.aba = Aba::Resumo;
             self.cfg_sub = SubConfig::Geral;
+            self.area = None;
+            self.area_gravavel = false;
+            tarefas.push(em_segundo_plano_curto(janelas::ler, Message::AreaLida));
         }
-        self.ajustar_aba();
-        if admin { carregar_contas() } else { Task::none() }
+        if admin {
+            tarefas.push(carregar_contas());
+        }
+        Task::batch(tarefas)
     }
 
     /// Volta à tela de entrada e esquece os dados lidos com a conta.
     fn saiu(&mut self, aviso: Option<String>) {
         self.conta = None;
+        self.area = None;
+        self.area_gravavel = false;
         self.usuario = conta::nome_em_uso();
         self.contas.clear();
         self.excluir_conta = None;
@@ -2344,10 +2526,10 @@ impl App {
                 "dados_op" => qualidade::carregar_dados_op().map(Message::Qualidade),
                 "checklists" => qualidade::carregar_checklists().map(Message::Qualidade),
                 "parciais" => Task::batch([carregar_parciais(), self.carregar_confirmacoes()]),
-                "historico" if self.aba == Aba::Configuracoes && self.cfg_sub == SubConfig::Historico => {
+                "historico" if self.aberta(Aba::Configuracoes) && self.cfg_sub == SubConfig::Historico => {
                     Task::batch([self.carregar_historico(false), carregar_usuarios_hist()])
                 }
-                "clientes" if self.aba == Aba::Configuracoes && self.cfg_sub == SubConfig::Ativos => carregar_ativos(),
+                "clientes" if self.aberta(Aba::Configuracoes) && self.cfg_sub == SubConfig::Ativos => carregar_ativos(),
                 // O administrador mudou alguma conta: relê a própria (permissões valem na hora).
                 // A lista de contas do administrador é relida na resposta (`entrou`).
                 "contas" => verificar_sessao(),
@@ -2479,9 +2661,110 @@ impl App {
         if self.conta.is_none() {
             return self.view_entrada();
         }
-        let corpo: Element<'_, Message> = match &self.analise {
-            _ if self.aba == Aba::Configuracoes => self.view_configuracoes(),
-            _ if self.aba == Aba::Qualidade => self.view_qualidade(),
+        column![self.view_cabecalho(), self.view_abas(), self.view_area()].spacing(10).padding(16).into()
+    }
+
+    /// As janelas abertas, cada uma com a sua barra de título.
+    fn view_area(&self) -> Element<'_, Message> {
+        let Some(area) = &self.area else {
+            return container(center(text("Abrindo as suas janelas...").size(14).style(text::secondary)))
+                .style(estilo_area)
+                .into();
+        };
+        if area.janelas.is_empty() {
+            return container(center(
+                text("Nenhuma janela aberta: escolha uma tela na barra acima ou clique em \"Criar janela\".").size(14).style(text::secondary),
+            ))
+            .style(estilo_area)
+            .into();
+        }
+        let titulos = self.titulos_das_abas();
+        let frente = area.na_frente().map(|j| j.id);
+        let vistas = area
+            .janelas
+            .iter()
+            .map(|j| {
+                // Tela que a conta não abre (ou desconhecida): a janela espera outra.
+                let aba = j.tela.as_deref().and_then(Aba::de_id).filter(|&a| self.aba_permitida(a));
+                let titulo = match aba {
+                    Some(aba) => titulos.iter().find(|(a, _)| *a == aba).map_or(aba.nome().to_string(), |(_, t)| t.clone()),
+                    None => "Nova janela".to_string(),
+                };
+                JanelaVista {
+                    id: j.id,
+                    ret: j.ret,
+                    maximizada: j.maximizada,
+                    encaixe: j.encaixe,
+                    conteudo: self.view_janela(j, aba, titulo, frente == Some(j.id)),
+                }
+            })
+            .collect();
+        let magnetizar = area.magnetizar;
+        let mut area = AreaDeTrabalho::new(
+            vistas,
+            Message::JanelaFocar,
+            Message::JanelaMudou,
+            Message::JanelaMaximizar,
+            Message::AreaMedida,
+        );
+        if magnetizar {
+            area = area.magnetizar(Message::JanelaEncaixar);
+        }
+        container(area).style(estilo_area).into()
+    }
+
+    fn view_janela<'a>(&'a self, j: &Janela, aba: Option<Aba>, titulo: String, na_frente: bool) -> Element<'a, Message> {
+        let botao = |rotulo: &'static str, tamanho: u32, msg: Message| {
+            button(text(rotulo).size(tamanho)).padding([2, 8]).style(button::text).on_press(msg)
+        };
+        let barra = container(
+            row![
+                text(titulo).size(13).font(NEGRITO).wrapping(text::Wrapping::None),
+                space::horizontal(),
+                botao(if j.maximizada { "Restaurar" } else { "Maximizar" }, 12, Message::JanelaMaximizar(j.id)),
+                botao("×", 16, Message::JanelaFechar(j.id)),
+            ]
+            .spacing(4)
+            .align_y(Center),
+        )
+        .padding([0, 10])
+        .height(janelas::BARRA)
+        .width(Fill)
+        .align_y(Center)
+        .clip(true)
+        .style(move |t: &Theme| estilo_barra_janela(t, na_frente));
+        let conteudo = match aba {
+            Some(aba) => self.view_corpo(aba),
+            None => self.view_escolher_tela(),
+        };
+        let corpo = container(conteudo).padding(10).width(Fill).height(Fill).clip(true);
+        container(column![barra, corpo])
+            .width(Fill)
+            .height(Fill)
+            .clip(true)
+            .style(move |t: &Theme| estilo_janela(t, na_frente))
+            .into()
+    }
+
+    /// Janela recém-criada: escolher a tela (aqui ou na barra de cima).
+    fn view_escolher_tela(&self) -> Element<'_, Message> {
+        let mut telas = row![].spacing(6);
+        for aba in Aba::TODAS.into_iter().filter(|&a| self.aba_permitida(a)) {
+            telas = telas.push(button(text(aba.nome()).size(13)).padding([6, 12]).style(button::secondary).on_press(Message::Aba(aba)));
+        }
+        center(
+            column![text("Escolha a tela desta janela").size(16), telas.wrap()]
+                .spacing(12)
+                .align_x(Center),
+        )
+        .into()
+    }
+
+    /// O que a janela da aba mostra.
+    fn view_corpo(&self, aba: Aba) -> Element<'_, Message> {
+        match &self.analise {
+            _ if aba == Aba::Configuracoes => self.view_configuracoes(),
+            _ if aba == Aba::Qualidade => self.view_qualidade(),
             None if self.coletando.is_some() => {
                 center(text("Coletando dados do eGestor... (leva cerca de 1 minuto por causa do limite da API)").size(16))
                     .into()
@@ -2495,7 +2778,7 @@ impl App {
                 .align_x(Center),
             )
             .into(),
-            Some(a) => match self.aba {
+            Some(a) => match aba {
                 Aba::Resumo => self.view_resumo(a),
                 Aba::Necessidades => self.view_necessidades(a),
                 Aba::MaoDeObra => self.view_mao_de_obra(a),
@@ -2504,12 +2787,7 @@ impl App {
                 Aba::Produtos => self.view_produtos(a),
                 Aba::Qualidade | Aba::Configuracoes => unreachable!("tratadas acima"),
             },
-        };
-
-        column![self.view_cabecalho(), self.view_abas(self.analise.as_ref()), rule::horizontal(1), corpo]
-            .spacing(10)
-            .padding(16)
-            .into()
+        }
     }
 
     fn view_cabecalho(&self) -> Element<'_, Message> {
@@ -2574,25 +2852,55 @@ impl App {
         self.contas.iter().filter(|c| !c.aprovado).count()
     }
 
-    /// Sem dados, só Resumo (a tela de "nenhum dado"), Qualidade e Configurações. Só as
-    /// abas que a conta pode abrir.
-    fn view_abas(&self, a: Option<&Analise>) -> Element<'_, Message> {
-        let abas = match a {
-            Some(a) => self.abas_com_dados(a),
-            None => vec![(Aba::Resumo, "Resumo".to_string())],
-        };
-        let configuracoes = match self.pendentes() {
-            0 => "Configurações".to_string(),
-            1 => "Configurações · 1 conta para autorizar".to_string(),
-            n => format!("Configurações · {n} contas para autorizar"),
-        };
-        let mut r = row![].spacing(4);
-        let fixas = [(Aba::Qualidade, "Qualidade".to_string()), (Aba::Configuracoes, configuracoes)];
-        for (aba, rotulo) in abas.into_iter().chain(fixas).filter(|(aba, _)| self.aba_permitida(*aba)) {
-            let estilo: EstiloBotao = if self.aba == aba { button::primary } else { button::text };
-            r = r.push(button(text(rotulo).size(14)).padding([6, 14]).style(estilo).on_press(Message::Aba(aba)));
+    /// Título de cada aba, com as contagens quando há dados.
+    fn titulos_das_abas(&self) -> Vec<(Aba, String)> {
+        let mut t = self.analise.as_ref().map(|a| self.abas_com_dados(a)).unwrap_or_default();
+        t.push((
+            Aba::Configuracoes,
+            match self.pendentes() {
+                0 => "Configurações".to_string(),
+                1 => "Configurações · 1 conta para autorizar".to_string(),
+                n => format!("Configurações · {n} contas para autorizar"),
+            },
+        ));
+        t
+    }
+
+    /// Barra de telas: um botão por tela que a conta pode abrir; mostra a tela na
+    /// janela da frente (como as abas). Em destaque a da janela da frente; contornadas
+    /// as que outra janela mostra. "Criar janela" abre uma vazia.
+    fn view_abas(&self) -> Element<'_, Message> {
+        let frente = self.area.as_ref().and_then(|a| a.na_frente()).and_then(|j| j.tela.as_deref()).and_then(Aba::de_id);
+        let mut r = row![].spacing(4).align_y(Center);
+        for aba in Aba::TODAS.into_iter().filter(|&a| self.aba_permitida(a)) {
+            let rotulo = match (aba, self.pendentes()) {
+                (Aba::Configuracoes, n) if n > 0 => format!("Configurações ({n})"),
+                _ => aba.nome().to_string(),
+            };
+            let estilo: EstiloBotao = match () {
+                _ if frente == Some(aba) => button::primary,
+                _ if self.aberta(aba) => button::secondary,
+                _ => button::text,
+            };
+            let b = button(text(rotulo).size(14)).padding([6, 14]).style(estilo);
+            r = r.push(b.on_press_maybe(self.area.is_some().then_some(Message::Aba(aba))));
         }
-        r.into()
+        r.push(space::horizontal())
+            .push(
+                button(text("Criar janela").size(13))
+                    .padding([6, 12])
+                    .style(button::secondary)
+                    .on_press_maybe(self.area.is_some().then_some(Message::CriarJanela)),
+            )
+            .push({
+                // Ligado fica em destaque, como um interruptor.
+                let ligado = self.area.as_ref().is_some_and(|a| a.magnetizar);
+                button(text("Magnetizar Janelas").size(13))
+                    .padding([6, 12])
+                    .style(if ligado { button::primary } else { button::secondary })
+                    .on_press_maybe(self.area.is_some().then_some(Message::AlternarMagnetizar))
+            })
+            .into()
     }
 
     fn abas_com_dados(&self, a: &Analise) -> Vec<(Aba, String)> {
@@ -5565,6 +5873,44 @@ fn cartao(theme: &Theme, status: button::Status) -> button::Style {
 }
 
 /// Moldura destacada da barra de grupo quando há OPs selecionadas.
+/// Fundo da área onde ficam as janelas.
+fn estilo_area(theme: &Theme) -> container::Style {
+    let p = theme.extended_palette();
+    container::Style { background: Some(p.background.weakest.color.into()), ..container::Style::default() }
+        .border(iced::border::rounded(6))
+}
+
+fn estilo_janela(theme: &Theme, na_frente: bool) -> container::Style {
+    let p = theme.extended_palette();
+    let borda = if na_frente { p.primary.base.color } else { p.background.strong.color };
+    container::Style {
+        background: Some(p.background.base.color.into()),
+        text_color: Some(p.background.base.text),
+        border: iced::Border { color: borda, width: 1.0, radius: 6.0.into() },
+        shadow: iced::Shadow {
+            color: iced::Color { a: if na_frente { 0.45 } else { 0.2 }, ..iced::Color::BLACK },
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: if na_frente { 14.0 } else { 6.0 },
+        },
+        ..container::Style::default()
+    }
+}
+
+fn estilo_barra_janela(theme: &Theme, na_frente: bool) -> container::Style {
+    let p = theme.extended_palette();
+    let (fundo, texto) = if na_frente {
+        (p.primary.weak.color, p.primary.weak.text)
+    } else {
+        (p.background.strong.color, p.background.strong.text)
+    };
+    container::Style {
+        background: Some(fundo.into()),
+        text_color: Some(texto),
+        border: iced::border::rounded(iced::border::top(6)),
+        ..container::Style::default()
+    }
+}
+
 fn grupo_ativo(theme: &Theme) -> container::Style {
     let p = theme.extended_palette();
     container::Style {
