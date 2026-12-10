@@ -7,15 +7,16 @@
 //!   Cada produto fica em no máximo um registro. O terminal de operação lê esses
 //!   dados; só grava quem tem a tela Qualidade liberada.
 //! - **CheckLists Inspeção Qualidade**: modelos de checklist (ver `checklists`).
+//! - **FIQI** (Ficha Inspeção Qualidade Individual): ainda sem conteúdo.
 
 use std::collections::HashMap;
 
 use anyhow::Result;
 use iced::{
     Alignment::Center,
-    Element, Font,
+    Element,
     Length::{Fill, FillPortion},
-    Task, font,
+    Task,
     widget::{Column, button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input},
 };
 use reqwest::Method;
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    fontes::{self, ComFonte, Tipo},
     api::{ErroHttp, Servidor},
     checklists::{self, Checklists},
     filtro::Busca,
@@ -31,7 +33,6 @@ use crate::{
     versoes::{self, Versao, Visor},
 };
 
-pub(crate) const NEGRITO: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
 const CAMINHO: &str = "/api/panorama/dados-op";
 /// Resultados mostrados na busca de itens e na de tipo de volume.
 const MAX_ITENS_BUSCA: usize = 60;
@@ -129,11 +130,13 @@ pub fn descrever_mudanca(acao: &str, d: &Value, produtos: Option<&HashMap<i64, P
 // =============================================================== estado ===
 
 /// Subtelas da aba Qualidade.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Sub {
     #[default]
     DadosOp,
     Checklists,
+    /// FIQI - Ficha Inspeção Qualidade Individual.
+    Fiqi,
 }
 
 /// Subsubtela "Criar Dado OP" / "Editar Dado OP".
@@ -317,9 +320,9 @@ impl Qualidade {
                 .cloned()
                 .unwrap_or_else(|| OpcaoChecklist { id: Some(id), nome: self.nome_checklist(id) }),
         };
-        let mut col = column![pick_list(opcoes, Some(atual), move |o: OpcaoChecklist| msg(o.id)).text_size(13).width(320)].spacing(4);
+        let mut col = column![pick_list(opcoes, Some(atual), move |o: OpcaoChecklist| msg(o.id)).text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos)).width(320)].spacing(4);
         if self.checklists.lista().is_empty() {
-            col = col.push(text("Nenhuma checklist criada (subtela \"CheckLists Inspeção Qualidade\").").size(12).style(text::secondary));
+            col = col.push(text("Nenhuma checklist criada (subtela \"CheckLists Inspeção Qualidade\").").fonte(Tipo::Pequeno, 12).style(text::secondary));
         }
         col.into()
     }
@@ -327,6 +330,17 @@ impl Qualidade {
     /// Registro em que o produto já está, se houver.
     fn registro_do(&self, cod: i64) -> Option<i64> {
         self.lista.iter().find(|d| d.produtos.contains(&cod)).map(|d| d.id)
+    }
+
+    /// Subtela e buscas, guardadas na sessão deste computador: (subtela, busca, busca das checklists).
+    pub fn sessao(&self) -> (Sub, String, String) {
+        (self.sub, self.busca.clone(), self.checklists.busca().to_string())
+    }
+
+    pub fn restaurar_sessao(&mut self, sub: Sub, busca: String, busca_checklists: String) {
+        self.sub = sub;
+        self.busca = busca;
+        self.checklists.definir_busca(busca_checklists);
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -417,11 +431,15 @@ impl Qualidade {
     pub fn view<'a>(&'a self, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
         let estilo = |s: Sub| if self.sub == s { button::secondary } else { button::text };
         let subs = row![
-            button(text("Dados P/ OP").size(13)).padding([4, 12]).style(estilo(Sub::DadosOp)).on_press(Msg::Sub(Sub::DadosOp)),
-            button(text("CheckLists Inspeção Qualidade").size(13))
+            button(text("Dados P/ OP").fonte(Tipo::Abas, 13)).padding([4, 12]).style(estilo(Sub::DadosOp)).on_press(Msg::Sub(Sub::DadosOp)),
+            button(text("CheckLists Inspeção Qualidade").fonte(Tipo::Abas, 13))
                 .padding([4, 12])
                 .style(estilo(Sub::Checklists))
                 .on_press(Msg::Sub(Sub::Checklists)),
+            button(text("FIQI - Ficha Inspeção Qualidade Individual").fonte(Tipo::Abas, 13))
+                .padding([4, 12])
+                .style(estilo(Sub::Fiqi))
+                .on_press(Msg::Sub(Sub::Fiqi)),
         ]
         .spacing(4);
         let corpo = match (self.sub, &self.versoes, &self.form) {
@@ -434,6 +452,7 @@ impl Qualidade {
             (Sub::DadosOp, None, Some(f)) => self.view_form(f, produtos),
             (Sub::DadosOp, None, None) => self.view_lista(produtos),
             (Sub::Checklists, ..) => self.checklists.view().map(Msg::Checklist),
+            (Sub::Fiqi, ..) => view_fiqi(),
         };
         column![subs, corpo].spacing(12).into()
     }
@@ -441,11 +460,11 @@ impl Qualidade {
     fn view_lista<'a>(&'a self, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
         let mut col = column![
             row![
-                text("Dados P/ OP").size(15).font(NEGRITO),
-                text_input("Buscar item...", &self.busca).on_input(Msg::Busca).size(13).width(320),
+                text("Dados P/ OP").fonte_negrito(Tipo::Titulos, 15),
+                text_input("Buscar item...", &self.busca).on_input(Msg::Busca).fonte(Tipo::Campos, 13).width(320),
                 space::horizontal(),
-                button(text("Atualizar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Atualizar),
-                button(text("Criar Dado OP").size(13)).padding([4, 12]).style(button::primary).on_press(Msg::Novo),
+                button(text("Atualizar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Msg::Atualizar),
+                button(text("Criar Dado OP").fonte(Tipo::Botoes, 13)).padding([4, 12]).style(button::primary).on_press(Msg::Novo),
             ]
             .spacing(10)
             .align_y(Center),
@@ -453,30 +472,30 @@ impl Qualidade {
                 "Criticidade, tipo de volume, quantidade por volume e atenções das OPs de cada item. \
                  Um registro pode valer para vários itens; cada item fica em um registro só."
             )
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .spacing(8);
         if let Some(e) = &self.erro {
-            col = col.push(text(e.as_str()).size(13).style(text::danger));
+            col = col.push(text(e.as_str()).fonte(Tipo::Comum, 13).style(text::danger));
         }
         if produtos.is_none() {
             col = col.push(
                 text("Sem dados do eGestor: os itens aparecem só pelo código. Clique em \"Atualizar do eGestor\".")
-                    .size(12)
+                    .fonte(Tipo::Pequeno, 12)
                     .style(text::warning),
             );
         }
         if !self.carregado {
-            return col.push(text("Carregando...").size(13).style(text::secondary)).into();
+            return col.push(text("Carregando...").fonte(Tipo::Comum, 13).style(text::secondary)).into();
         }
         if self.lista.is_empty() {
             return col
                 .push(
                     container(
                         column![
-                            text("Nenhum dado p/ OP criado ainda.").size(14),
-                            button(text("Criar Dado OP").size(13)).style(button::primary).on_press(Msg::Novo),
+                            text("Nenhum dado p/ OP criado ainda.").fonte(Tipo::Subtitulos, 14),
+                            button(text("Criar Dado OP").fonte(Tipo::Botoes, 13)).style(button::primary).on_press(Msg::Novo),
                         ]
                         .spacing(10)
                         .align_x(Center),
@@ -499,7 +518,7 @@ impl Qualidade {
             cartoes = cartoes.push(self.view_cartao(d, produtos));
         }
         if !algum {
-            cartoes = cartoes.push(text("Nenhum registro com esse item.").size(13).style(text::secondary));
+            cartoes = cartoes.push(text("Nenhum registro com esse item.").fonte(Tipo::Comum, 13).style(text::secondary));
         }
         col.push(scrollable(cartoes.padding(iced::Padding::ZERO.right(16))).height(Fill)).into()
     }
@@ -509,25 +528,25 @@ impl Qualidade {
         let livre = !self.gravando;
         let acoes = if self.excluir == Some(id) {
             row![
-                text("Excluir este registro?").size(12),
-                button(text("Confirmar exclusão").size(12))
+                text("Excluir este registro?").fonte(Tipo::Pequeno, 12),
+                button(text("Confirmar exclusão").fonte(Tipo::Botoes, 12))
                     .padding([4, 10])
                     .style(button::danger)
                     .on_press_maybe(livre.then_some(Msg::ConfirmarExcluir(id))),
-                button(text("Cancelar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(None)),
+                button(text("Cancelar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(None)),
             ]
         } else {
             row![
-                button(text("Editar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Editar(id)),
-                button(text("Versões").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Versoes(id)),
-                button(text("Excluir").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(Some(id))),
+                button(text("Editar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Msg::Editar(id)),
+                button(text("Versões").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Versoes(id)),
+                button(text("Excluir").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(Some(id))),
             ]
         }
         .spacing(6)
         .align_y(Center);
 
         let topo = row![
-            container(text(format!("Versão {}", versoes::rotulo(d.versao))).size(12)).padding([2, 8]).style(container::bordered_box),
+            container(text(format!("Versão {}", versoes::rotulo(d.versao))).fonte(Tipo::Pequeno, 12)).padding([2, 8]).style(container::bordered_box),
             space::horizontal(),
             acoes,
         ]
@@ -537,7 +556,7 @@ impl Qualidade {
         let col = column![
             topo,
             self.view_detalhes(d, produtos, MAX_ITENS_CARTAO),
-            text(format!("Atualizado em {}{quem}", historico::hora_local(&d.atualizado_em))).size(11).style(text::secondary),
+            text(format!("Atualizado em {}{quem}", historico::hora_local(&d.atualizado_em))).fonte(Tipo::Notas, 11).style(text::secondary),
         ]
         .spacing(6);
         container(col).padding([10, 12]).width(Fill).style(container::rounded_box).into()
@@ -547,40 +566,40 @@ impl Qualidade {
     fn view_detalhes<'a>(&self, d: &'a DadoOp, produtos: Option<&HashMap<i64, Produto>>, max_itens: usize) -> Element<'a, Msg> {
         let n = d.produtos.len();
         let topo = row![
-            container(text(format!("Criticidade {}", d.criticidade)).size(13).font(NEGRITO)).padding([2, 10]).style(container::bordered_box),
-            text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).size(13).style(text::secondary),
+            container(text(format!("Criticidade {}", d.criticidade)).fonte_negrito(Tipo::Comum, 13)).padding([2, 10]).style(container::bordered_box),
+            text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).fonte(Tipo::Comum, 13).style(text::secondary),
         ]
         .spacing(10)
         .align_y(Center);
 
         let mut itens = Column::new().spacing(2);
         for &cod in d.produtos.iter().take(max_itens) {
-            itens = itens.push(text(rotulo(produtos, cod)).size(13));
+            itens = itens.push(text(rotulo(produtos, cod)).fonte(Tipo::Comum, 13));
         }
         if n > max_itens {
-            itens = itens.push(text(format!("+ {} itens", n - max_itens)).size(12).style(text::secondary));
+            itens = itens.push(text(format!("+ {} itens", n - max_itens)).fonte(Tipo::Pequeno, 12).style(text::secondary));
         }
 
-        let volume = text(format!("Volume: {} · {} por volume", rotulo(produtos, d.tipo_volume), fmt::qtd(d.qtd_volume))).size(13);
+        let volume = text(format!("Volume: {} · {} por volume", rotulo(produtos, d.tipo_volume), fmt::qtd(d.qtd_volume))).fonte(Tipo::Comum, 13);
         let nome = |c: Option<i64>| c.map_or_else(|| "nenhuma".to_string(), |id| self.nome_checklist(id));
         let checklists =
-            text(format!("CheckList Criticidade: {} · CheckList Setup: {}", nome(d.checklist_criticidade), nome(d.checklist_setup))).size(13);
+            text(format!("CheckList Criticidade: {} · CheckList Setup: {}", nome(d.checklist_criticidade), nome(d.checklist_setup))).fonte(Tipo::Comum, 13);
         let mut col = column![topo, itens, volume, checklists].spacing(6);
         if !d.atencoes.is_empty() {
-            col = col.push(column![text("Atenções").size(12).font(NEGRITO), text(d.atencoes.as_str()).size(13)].spacing(2));
+            col = col.push(column![text("Atenções").fonte_negrito(Tipo::Pequeno, 12), text(d.atencoes.as_str()).fonte(Tipo::Comum, 13)].spacing(2));
         }
         col.into()
     }
 
     fn view_form<'a>(&'a self, f: &'a Formulario, produtos: Option<&'a HashMap<i64, Produto>>) -> Element<'a, Msg> {
         let titulo = row![
-            button(text("← Voltar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Voltar),
-            text(if f.id.is_some() { "Editar Dado OP" } else { "Criar Dado OP" }).size(16).font(NEGRITO),
+            button(text("← Voltar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Voltar),
+            text(if f.id.is_some() { "Editar Dado OP" } else { "Criar Dado OP" }).fonte_negrito(Tipo::Titulos, 16),
             text(match f.id {
                 Some(_) => format!("versão {} · salvar com alterações cria a {}", versoes::rotulo(f.versao), versoes::rotulo(f.versao + 1)),
                 None => "será a versão 1.0".to_string(),
             })
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .spacing(10)
@@ -589,13 +608,13 @@ impl Qualidade {
         // ---- Itens
         let mut escolhidos = Column::new().spacing(4);
         if f.itens.is_empty() {
-            escolhidos = escolhidos.push(text("Nenhum item escolhido.").size(12).style(text::secondary));
+            escolhidos = escolhidos.push(text("Nenhum item escolhido.").fonte(Tipo::Pequeno, 12).style(text::secondary));
         }
         for &cod in &f.itens {
             escolhidos = escolhidos.push(
                 row![
-                    text(rotulo(produtos, cod)).size(13).width(Fill),
-                    button(text("Tirar").size(11)).padding([2, 8]).style(button::text).on_press(Msg::RemoverItem(cod)),
+                    text(rotulo(produtos, cod)).fonte(Tipo::Comum, 13).width(Fill),
+                    button(text("Tirar").fonte(Tipo::Botoes, 11)).padding([2, 8]).style(button::text).on_press(Msg::RemoverItem(cod)),
                 ]
                 .spacing(6)
                 .align_y(Center),
@@ -603,18 +622,18 @@ impl Qualidade {
         }
         let mut resultados = Column::new().spacing(2);
         match produtos {
-            None => resultados = resultados.push(text("Sem dados do eGestor para buscar itens.").size(12).style(text::warning)),
+            None => resultados = resultados.push(text("Sem dados do eGestor para buscar itens.").fonte(Tipo::Pequeno, 12).style(text::warning)),
             Some(p) if !f.busca_item.trim().is_empty() => {
                 let achados = buscar(p, &f.busca_item, MAX_ITENS_BUSCA, |c| f.itens.contains(&c));
                 if achados.is_empty() {
-                    resultados = resultados.push(text("Nenhum item encontrado.").size(12).style(text::secondary));
+                    resultados = resultados.push(text("Nenhum item encontrado.").fonte(Tipo::Pequeno, 12).style(text::secondary));
                 }
                 for prod in achados {
                     let cod = prod.codigo;
                     let outro = self.registro_do(cod).filter(|&id| Some(id) != f.id);
-                    let mut linha = row![text(rotulo(produtos, cod)).size(13).width(Fill)].spacing(6).align_y(Center);
+                    let mut linha = row![text(rotulo(produtos, cod)).fonte(Tipo::Comum, 13).width(Fill)].spacing(6).align_y(Center);
                     if outro.is_some() {
-                        linha = linha.push(text("já tem dados p/ OP").size(11).style(text::secondary));
+                        linha = linha.push(text("já tem dados p/ OP").fonte(Tipo::Notas, 11).style(text::secondary));
                     }
                     resultados = resultados.push(
                         button(linha)
@@ -625,15 +644,15 @@ impl Qualidade {
                     );
                 }
             }
-            Some(_) => resultados = resultados.push(text("Digite para buscar e clique no item para adicionar.").size(12).style(text::secondary)),
+            Some(_) => resultados = resultados.push(text("Digite para buscar e clique no item para adicionar.").fonte(Tipo::Pequeno, 12).style(text::secondary)),
         }
         let col_itens = column![
-            text(format!("Itens ({})", f.itens.len())).size(14).font(NEGRITO),
-            text("Todos os itens escolhidos recebem os mesmos dados.").size(12).style(text::secondary),
+            text(format!("Itens ({})", f.itens.len())).fonte_negrito(Tipo::Subtitulos, 14),
+            text("Todos os itens escolhidos recebem os mesmos dados.").fonte(Tipo::Pequeno, 12).style(text::secondary),
             container(scrollable(escolhidos.padding(iced::Padding::ZERO.right(16))).height(FillPortion(2)))
                 .padding(8)
                 .style(container::bordered_box),
-            text_input("Buscar item por código ou descrição...", &f.busca_item).on_input(Msg::BuscaItem).size(13),
+            text_input("Buscar item por código ou descrição...", &f.busca_item).on_input(Msg::BuscaItem).fonte(Tipo::Campos, 13),
             scrollable(resultados.padding(iced::Padding::ZERO.right(16))).height(FillPortion(3)),
         ]
         .spacing(8)
@@ -643,7 +662,7 @@ impl Qualidade {
         let mut niveis = row![].spacing(6);
         for n in NIVEIS {
             let estilo = if f.criticidade == Some(n) { button::primary } else { button::secondary };
-            niveis = niveis.push(button(text(n.to_string()).size(15).font(NEGRITO)).padding([6, 16]).style(estilo).on_press(Msg::Criticidade(n)));
+            niveis = niveis.push(button(text(n.to_string()).fonte_negrito(Tipo::Botoes, 15)).padding([6, 16]).style(estilo).on_press(Msg::Criticidade(n)));
         }
 
         let mut volume = Column::new().spacing(4);
@@ -651,19 +670,19 @@ impl Qualidade {
             Some(v) => {
                 volume = volume.push(
                     row![
-                        text(rotulo(produtos, v)).size(13).width(Fill),
-                        button(text("Trocar").size(11)).padding([2, 8]).style(button::text).on_press(Msg::TipoVolume(None)),
+                        text(rotulo(produtos, v)).fonte(Tipo::Comum, 13).width(Fill),
+                        button(text("Trocar").fonte(Tipo::Botoes, 11)).padding([2, 8]).style(button::text).on_press(Msg::TipoVolume(None)),
                     ]
                     .spacing(6)
                     .align_y(Center),
                 );
             }
             None => {
-                volume = volume.push(text_input("Buscar produto do volume...", &f.busca_volume).on_input(Msg::BuscaVolume).size(13));
+                volume = volume.push(text_input("Buscar produto do volume...", &f.busca_volume).on_input(Msg::BuscaVolume).fonte(Tipo::Campos, 13));
                 if let Some(p) = produtos {
                     for prod in buscar(p, &f.busca_volume, MAX_VOLUMES_BUSCA, |_| false) {
                         volume = volume.push(
-                            button(text(rotulo(produtos, prod.codigo)).size(13))
+                            button(text(rotulo(produtos, prod.codigo)).fonte(Tipo::Botoes, 13))
                                 .width(Fill)
                                 .padding([3, 8])
                                 .style(button::text)
@@ -674,7 +693,7 @@ impl Qualidade {
             }
         }
 
-        let campo = |rotulo: &'a str, conteudo: Element<'a, Msg>| column![text(rotulo).size(13).font(NEGRITO), conteudo].spacing(4);
+        let campo = |rotulo: &'a str, conteudo: Element<'a, Msg>| column![text(rotulo).fonte_negrito(Tipo::Comum, 13), conteudo].spacing(4);
         let mut dados = column![
             column![
                 campo("1 · Nível de criticidade", niveis.into()),
@@ -685,24 +704,24 @@ impl Qualidade {
             campo("3 · Tipo de volume", volume.into()),
             campo(
                 "4 · Quantidade por volume",
-                text_input("Ex.: 50", &f.qtd_volume).on_input(Msg::QtdVolume).on_submit(Msg::Salvar).size(13).width(160).into(),
+                text_input("Ex.: 50", &f.qtd_volume).on_input(Msg::QtdVolume).on_submit(Msg::Salvar).fonte(Tipo::Campos, 13).width(160).into(),
             ),
             campo(
                 "5 · Atenções",
-                text_editor(&f.atencoes).placeholder("Cuidados para a produção destes itens...").on_action(Msg::Atencoes).size(13).height(140).into(),
+                text_editor(&f.atencoes).placeholder("Cuidados para a produção destes itens...").on_action(Msg::Atencoes).fonte(Tipo::Campos, 13).height(140).into(),
             ),
         ]
         .spacing(14);
         if let Some(e) = &f.erro {
-            dados = dados.push(text(e.as_str()).size(13).style(text::danger));
+            dados = dados.push(text(e.as_str()).fonte(Tipo::Comum, 13).style(text::danger));
         }
         dados = dados.push(
             row![
-                button(text(if self.gravando { "Salvando..." } else { "Salvar" }).size(13))
+                button(text(if self.gravando { "Salvando..." } else { "Salvar" }).fonte(Tipo::Botoes, 13))
                     .padding([6, 16])
                     .style(button::primary)
                     .on_press_maybe((!self.gravando).then_some(Msg::Salvar)),
-                button(text("Cancelar").size(13)).padding([6, 16]).style(button::text).on_press(Msg::Voltar),
+                button(text("Cancelar").fonte(Tipo::Botoes, 13)).padding([6, 16]).style(button::text).on_press(Msg::Voltar),
             ]
             .spacing(8),
         );
@@ -710,6 +729,16 @@ impl Qualidade {
 
         column![titulo, row![col_itens, dados].spacing(24).height(Fill)].spacing(12).into()
     }
+}
+
+/// Subtela "FIQI - Ficha Inspeção Qualidade Individual" (conteúdo a definir).
+fn view_fiqi<'a>() -> Element<'a, Msg> {
+    column![
+        text("FIQI - Ficha Inspeção Qualidade Individual").fonte_negrito(Tipo::Titulos, 15),
+        container(text("Em construção.").fonte(Tipo::Subtitulos, 14).style(text::secondary)).center_x(Fill).padding(30),
+    ]
+    .spacing(8)
+    .into()
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use anyhow::Result;
 use iced::{Point, Size};
 use serde::{Deserialize, Serialize};
 
-use crate::api::Servidor;
+use crate::{api::Servidor, fontes::Fontes};
 
 pub const CAMINHO: &str = "/api/panorama/area-de-trabalho";
 /// Altura da barra de título, por onde a janela é arrastada.
@@ -72,6 +72,10 @@ pub struct Area {
     pub janelas: Vec<Janela>,
     /// "Magnetizar Janelas": soltar a janela numa borda encaixa ela ali.
     pub magnetizar: bool,
+    /// Fonte e tamanho de cada tipo de texto (Configurações → Fontes); ficam aqui
+    /// para também serem da conta.
+    #[serde(skip_serializing_if = "Fontes::vazia")]
+    pub fontes: Fontes,
 }
 
 impl Area {

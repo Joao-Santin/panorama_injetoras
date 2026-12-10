@@ -9,9 +9,9 @@ use std::{
 use futures::channel::oneshot;
 use iced::{
     Alignment::Center,
-    Element, Font,
+    Element,
     Length::{Fill, FillPortion},
-    Size, Subscription, Task, Theme, font,
+    Size, Subscription, Task, Theme,
     alignment::Horizontal::{self, Left, Right},
     widget::{
         Column, button, canvas, center, checkbox, column, container, operation, pick_list, progress_bar, row, rule, scrollable,
@@ -34,6 +34,7 @@ use crate::{
     estrutura::{self, Estrutura, MaterialSomado, No, TipoNo},
     filtro::{self, AcaoFiltro, Busca, Filtro, Opcao, TipoUso},
     fmt,
+    fontes::{self, ComFonte, Tipo},
     historico::{self, ClienteAtivo, Registro},
     janelas::{self, Area, Janela, Retangulo},
     locais::{self, Locais},
@@ -43,11 +44,11 @@ use crate::{
     perfis::{self, Perfil, Visao},
     qualidade::{self, Qualidade},
     seletor_cor::{Hsv, Seletor},
+    sessao::{self, PeriodoSalvo, Sessao},
     simulacao::{self, Simulacao, Simulado},
     trello::{self, Etapa, Situacao, Situacoes},
 };
 
-const NEGRITO: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
 const ITENS_POR_PAGINA: usize = 300;
 const ID_LISTA_PRODUTOS: &str = "lista_produtos";
 const QTD_PECAS_PADRAO: &str = "1";
@@ -137,7 +138,7 @@ pub enum ModoEntrada {
 }
 
 /// O que o banner da aba Produtos mostra do item selecionado.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VisaoComposicao {
     /// Só o primeiro nível, como está cadastrado.
     Direta,
@@ -277,7 +278,7 @@ pub enum OrdemNec {
 
 impl OrdemNec {
     /// Ordenação ao abrir o programa (e de perfis salvos sem ordenação).
-    const PADRAO: OrdemNec = Self::CustoFalta;
+    pub const PADRAO: OrdemNec = Self::CustoFalta;
 
     const TODAS: [OrdemNec; 6] =
         [Self::CustoFalta, Self::Falta, Self::Necessidade, Self::Saldo, Self::SaldoOpsSimulacao, Self::Nome];
@@ -308,7 +309,7 @@ impl std::fmt::Display for OrdemNec {
 }
 
 /// Ordem da lista da aba OPs em aberto.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OrdemOp {
     Numero,
     Maquina,
@@ -329,7 +330,7 @@ impl std::fmt::Display for OrdemOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FiltroGrav {
     Todas,
     Alta,
@@ -444,6 +445,12 @@ pub enum Message {
     AlternarMagnetizar,
     /// Soltou a janela numa borda com "Magnetizar Janelas" ligado.
     JanelaEncaixar(u64, janelas::Encaixe),
+    /// Fontes instaladas no computador (para escolher em Configurações → Fontes).
+    FontesInstaladas(Result<Vec<String>, String>),
+    FonteFamilia(fontes::Tipo, fontes::OpcaoFamilia),
+    FonteTamanho(fontes::Tipo, u16),
+    /// Volta todos os tipos de texto ao padrão.
+    FontesPadrao,
     BuscaNec(String),
     SoFaltas(bool),
     OrdemNec(OrdemNec),
@@ -561,11 +568,13 @@ pub enum Message {
 }
 
 /// Telas dentro da aba Configurações.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SubConfig {
     Geral,
     Historico,
     Ativos,
+    /// Fonte e tamanho de cada tipo de texto (de cada conta).
+    Fontes,
     /// Contas e telas liberadas: só o administrador.
     Permissoes,
 }
@@ -574,7 +583,7 @@ impl SubConfig {
     /// Nome da tela nas permissões. Geral é de todos; Permissões, só do administrador.
     fn tela(self) -> Option<&'static str> {
         match self {
-            Self::Geral | Self::Permissoes => None,
+            Self::Geral | Self::Fontes | Self::Permissoes => None,
             Self::Historico => Some("historico"),
             Self::Ativos => Some("ativos"),
         }
@@ -813,6 +822,8 @@ pub struct App {
     /// apagar a área guardada com a padrão).
     area_gravavel: bool,
     area_medida: Option<Size>,
+    /// Fontes instaladas no computador; `None` = ainda não lidas.
+    fontes_instaladas: Option<Vec<fontes::OpcaoFamilia>>,
     busca_nec: String,
     so_faltas: bool,
     ordem_nec: OrdemNec,
@@ -928,6 +939,10 @@ pub struct App {
     hist_erro: Option<String>,
     ativos: Vec<ClienteAtivo>,
     ativos_erro: Option<String>,
+    /// Grava a sessão deste computador (`sessao.rs`) quando ela muda.
+    gravador_sessao: mpsc::Sender<Sessao>,
+    /// Última sessão enviada para gravar.
+    sessao_gravada: Sessao,
 }
 
 /// Roda `f` numa thread (as chamadas ao servidor bloqueiam) e entrega o resultado em `msg`.
@@ -1095,7 +1110,7 @@ fn gravar_no_servidor(srv: &Servidor, pedido: Pedido) -> anyhow::Result<Resposta
 impl App {
     /// Começa vazio: os dados chegam quando a conexão com o servidor abre (`Aviso::Conectado`).
     fn boot() -> (Self, Task<Message>) {
-        let app = Self {
+        let mut app = Self {
             analise: None,
             coletando: None,
             conectado: false,
@@ -1107,6 +1122,7 @@ impl App {
             area: None,
             area_gravavel: false,
             area_medida: None,
+            fontes_instaladas: None,
             busca_nec: String::new(),
             so_faltas: false,
             ordem_nec: OrdemNec::PADRAO,
@@ -1192,7 +1208,12 @@ impl App {
             hist_erro: None,
             ativos: Vec::new(),
             ativos_erro: None,
+            gravador_sessao: sessao::iniciar_gravador(),
+            sessao_gravada: Sessao::default(),
         };
+        // Volta como as telas estavam ao fechar o programa neste computador.
+        app.restaurar_sessao(sessao::ler());
+        app.sessao_gravada = app.sessao_atual();
         // Com sessão guardada, confere se ainda vale; sem, mostra a tela de entrada.
         let inicio = if app.verificando { verificar_sessao() } else { carregar_sem_contas() };
         (app, inicio)
@@ -1217,7 +1238,14 @@ impl App {
         if self.escuro { Theme::Dark } else { Theme::Light }
     }
 
+    /// Trata a mensagem e, se algo da sessão mudou (busca, filtro, ordenação...), grava.
     fn update(&mut self, msg: Message) -> Task<Message> {
+        let tarefa = self.tratar(msg);
+        self.gravar_sessao();
+        tarefa
+    }
+
+    fn tratar(&mut self, msg: Message) -> Task<Message> {
         match msg {
             // Quem busca é o servidor: aqui só se pede. O andamento chega pelos avisos,
             // e todos os panoramas abertos recarregam quando ele termina.
@@ -1258,6 +1286,10 @@ impl App {
                 self.recalcular_venda_periodo(Tabela::Produtos);
                 self.recalcular_venda_periodo(Tabela::Necessidades);
                 self.recalcular_grupo();
+                // OP que ficou selecionada da última vez: busca o realizado dela.
+                if self.op_sel.is_some() && self.confirmacoes.as_ref().map(|(op, _)| *op) != self.op_sel {
+                    return self.carregar_confirmacoes();
+                }
             }
             Message::Egestor(Ok(None)) => self.servidor_sem_dados = true,
             Message::Egestor(Err(e)) => self.status = Some((true, format!("Não consegui ler os dados do servidor: {e}"))),
@@ -1369,6 +1401,23 @@ impl App {
                     return self.gravar_area();
                 }
             }
+            Message::FontesInstaladas(r) => {
+                let nomes = r.unwrap_or_default().into_iter().map(Some);
+                self.fontes_instaladas = Some(std::iter::once(None).chain(nomes).map(fontes::OpcaoFamilia).collect());
+            }
+            Message::FonteFamilia(t, f) => {
+                return self.mudar_fonte(|fs| {
+                    let e = fs.de(t);
+                    fs.definir(t, fontes::Estilo { familia: f.0, ..e });
+                });
+            }
+            Message::FonteTamanho(t, tam) => {
+                return self.mudar_fonte(|fs| {
+                    let e = fs.de(t);
+                    fs.definir(t, fontes::Estilo { tamanho: tam, ..e });
+                });
+            }
+            Message::FontesPadrao => return self.mudar_fonte(|fs| *fs = fontes::Fontes::default()),
             Message::AlternarMagnetizar => {
                 if let Some(a) = self.area.as_mut() {
                     a.magnetizar = !a.magnetizar;
@@ -1997,6 +2046,118 @@ impl App {
         Task::none()
     }
 
+    // ------------------------------------------------------- sessão ---
+
+    /// Como as telas estão agora, do jeito que fica guardado neste computador.
+    fn sessao_atual(&self) -> Sessao {
+        // O período padrão ("últimos 90 dias") acompanha a data: só guarda o escolhido.
+        let periodo = |p: Periodo| (p != Periodo::default()).then(|| PeriodoSalvo::de(p));
+        let (qualidade_sub, busca_qualidade, busca_checklists) = self.qualidade.sessao();
+        Sessao {
+            escuro: self.escuro,
+            busca_nec: self.busca_nec.clone(),
+            so_faltas: self.so_faltas,
+            ordem_nec: self.ordem_nec,
+            ordem_col_nec: self.ordem_col_nec,
+            filtro_nec: self.filtro_nec.clone(),
+            periodo_nec: periodo(self.periodo_nec),
+            base_nec: self.base_nec,
+            juntar_locais_nec: self.juntar_locais_nec,
+            perfil_nec: self.perfis_nec.ativo,
+            modo_filtro_nec: self.modo_filtro_nec,
+            modo_config_nec: self.modo_config_nec,
+            modo_simulacoes: self.modo_simulacoes,
+            material_sel: self.material_sel,
+            grupo_ops: self.grupo_ops.clone(),
+            busca_sim: self.busca_sim.clone(),
+            qtd_sim: self.qtd_sim.clone(),
+            sim_aberta: self.sim_aberta,
+            busca_op: self.busca_op.clone(),
+            so_ops_falta: self.so_ops_falta,
+            ordem_op: self.ordem_op,
+            op_sel: self.op_sel,
+            filtro_grav: self.filtro_grav,
+            busca_prod: self.busca_prod.clone(),
+            so_usados: self.so_usados,
+            so_negativos: self.so_negativos,
+            juntar_locais: self.juntar_locais,
+            ordem_col_prod: self.ordem_col_prod,
+            filtro_prod: self.filtro_prod.clone(),
+            periodo_prod: periodo(self.periodo_prod),
+            base_prod: self.base_prod,
+            perfil_prod: self.perfis_prod.ativo,
+            modo_filtro_prod: self.modo_filtro_prod,
+            modo_config_prod: self.modo_config_prod,
+            produto_sel: self.produto_sel,
+            pagina_prod: self.pagina_prod,
+            visao_composicao: self.visao_composicao,
+            qtd_pecas: self.qtd_pecas.clone(),
+            qualidade_sub,
+            busca_qualidade,
+            busca_checklists,
+            cfg_sub: self.cfg_sub,
+            hist_usuario: self.hist_filtro.nome(),
+        }
+    }
+
+    /// Volta as telas como estavam ao fechar. Chamado ao abrir, antes de ter dados:
+    /// o que depende deles (venda no período, grupo de OPs, locais juntados) é
+    /// calculado quando chegam, e o que sumiu (OP fechada, perfil excluído) é esquecido.
+    fn restaurar_sessao(&mut self, s: Sessao) {
+        self.escuro = s.escuro;
+        self.busca_nec = s.busca_nec;
+        self.so_faltas = s.so_faltas;
+        self.ordem_nec = s.ordem_nec;
+        self.ordem_col_nec = s.ordem_col_nec;
+        self.filtro_nec = s.filtro_nec;
+        self.periodo_nec = s.periodo_nec.and_then(|p| p.periodo()).unwrap_or_default();
+        self.base_nec = s.base_nec;
+        self.juntar_locais_nec = s.juntar_locais_nec;
+        self.perfis_nec.ativo = s.perfil_nec;
+        // Os painéis ocupam o mesmo lugar: só um aberto por tabela.
+        self.modo_filtro_nec = s.modo_filtro_nec;
+        self.modo_config_nec = s.modo_config_nec && !s.modo_filtro_nec;
+        self.modo_simulacoes = s.modo_simulacoes && !s.modo_filtro_nec && !s.modo_config_nec;
+        self.material_sel = s.material_sel;
+        self.grupo_ops = s.grupo_ops;
+        self.busca_sim = s.busca_sim;
+        self.qtd_sim = s.qtd_sim;
+        self.sim_aberta = s.sim_aberta;
+        self.busca_op = s.busca_op;
+        self.so_ops_falta = s.so_ops_falta;
+        self.ordem_op = s.ordem_op;
+        self.op_sel = s.op_sel;
+        self.filtro_grav = s.filtro_grav;
+        self.busca_prod = s.busca_prod;
+        self.so_usados = s.so_usados;
+        self.so_negativos = s.so_negativos;
+        self.juntar_locais = s.juntar_locais;
+        self.ordem_col_prod = s.ordem_col_prod;
+        self.filtro_prod = s.filtro_prod;
+        self.periodo_prod = s.periodo_prod.and_then(|p| p.periodo()).unwrap_or_default();
+        self.base_prod = s.base_prod;
+        self.perfis_prod.ativo = s.perfil_prod;
+        self.modo_filtro_prod = s.modo_filtro_prod;
+        self.modo_config_prod = s.modo_config_prod && !s.modo_filtro_prod;
+        self.produto_sel = s.produto_sel;
+        self.pagina_prod = s.pagina_prod;
+        self.visao_composicao = s.visao_composicao;
+        self.qtd_pecas = s.qtd_pecas;
+        self.qualidade.restaurar_sessao(s.qualidade_sub, s.busca_qualidade, s.busca_checklists);
+        // Se a conta não tiver acesso à subtela, `ajustar_aba` volta para a Geral ao entrar.
+        self.cfg_sub = s.cfg_sub;
+        self.hist_filtro = s.hist_usuario.map_or(FiltroUsuario::Todos, FiltroUsuario::Usuario);
+    }
+
+    /// Manda gravar a sessão se ela mudou desde a última vez.
+    fn gravar_sessao(&mut self) {
+        let atual = self.sessao_atual();
+        if atual != self.sessao_gravada {
+            let _ = self.gravador_sessao.send(atual.clone());
+            self.sessao_gravada = atual;
+        }
+    }
+
     /// Campos de volumes da linha para editar: começa do que está salvo.
     fn campos_editados(&mut self, chave: parcial::Chave) -> &mut Campos {
         let salvo = self.lancamento(chave).cloned();
@@ -2026,6 +2187,11 @@ impl App {
             SubConfig::Historico => Task::batch([self.carregar_historico(false), carregar_usuarios_hist()]),
             SubConfig::Ativos => carregar_ativos(),
             SubConfig::Permissoes => carregar_contas(),
+            // A lista de fontes do computador só precisa ser lida uma vez.
+            SubConfig::Fontes if self.fontes_instaladas.is_none() => {
+                em_segundo_plano(|| Ok(fontes::instaladas()), Message::FontesInstaladas)
+            }
+            SubConfig::Fontes => Task::none(),
         }
     }
 
@@ -2087,6 +2253,14 @@ impl App {
         if self.area.as_mut().is_some_and(f) { self.gravar_area() } else { Task::none() }
     }
 
+    /// Muda as fontes da conta: valem na hora e são gravadas com as janelas.
+    fn mudar_fonte(&mut self, f: impl FnOnce(&mut fontes::Fontes)) -> Task<Message> {
+        let Some(area) = self.area.as_mut() else { return Task::none() };
+        f(&mut area.fontes);
+        fontes::aplicar(area.fontes.clone());
+        self.gravar_area()
+    }
+
     /// Grava as janelas no servidor (na fila do gravador, na ordem das mudanças).
     fn gravar_area(&self) -> Task<Message> {
         let Some(area) = self.area.as_ref().filter(|_| self.area_gravavel) else { return Task::none() };
@@ -2117,6 +2291,7 @@ impl App {
                 Area::padrao(primeira.id())
             }
         });
+        fontes::aplicar(self.area.as_ref().map(|a| a.fontes.clone()).unwrap_or_default());
         let ajuste = self.ajustar_aba();
         let qualidade = if self.aberta(Aba::Qualidade) {
             qualidade::carregar().map(Message::Qualidade)
@@ -2158,7 +2333,6 @@ impl App {
         let mut tarefas = vec![self.ajustar_aba()];
         // As janelas são da conta: ao entrar, abre as que ela deixou abertas.
         if primeira_vez {
-            self.cfg_sub = SubConfig::Geral;
             self.area = None;
             self.area_gravavel = false;
             tarefas.push(em_segundo_plano_curto(janelas::ler, Message::AreaLida));
@@ -2174,7 +2348,11 @@ impl App {
         self.conta = None;
         self.area = None;
         self.area_gravavel = false;
+        // As fontes são da conta: a tela de entrada volta ao padrão.
+        fontes::aplicar(fontes::Fontes::default());
         self.usuario = conta::nome_em_uso();
+        // A próxima conta pode não ter acesso à subtela aberta.
+        self.cfg_sub = SubConfig::Geral;
         self.contas.clear();
         self.excluir_conta = None;
         self.ent_modo = ModoEntrada::Entrar;
@@ -2667,13 +2845,13 @@ impl App {
     /// As janelas abertas, cada uma com a sua barra de título.
     fn view_area(&self) -> Element<'_, Message> {
         let Some(area) = &self.area else {
-            return container(center(text("Abrindo as suas janelas...").size(14).style(text::secondary)))
+            return container(center(text("Abrindo as suas janelas...").fonte(Tipo::Subtitulos, 14).style(text::secondary)))
                 .style(estilo_area)
                 .into();
         };
         if area.janelas.is_empty() {
             return container(center(
-                text("Nenhuma janela aberta: escolha uma tela na barra acima ou clique em \"Criar janela\".").size(14).style(text::secondary),
+                text("Nenhuma janela aberta: escolha uma tela na barra acima ou clique em \"Criar janela\".").fonte(Tipo::Subtitulos, 14).style(text::secondary),
             ))
             .style(estilo_area)
             .into();
@@ -2719,7 +2897,7 @@ impl App {
         };
         let barra = container(
             row![
-                text(titulo).size(13).font(NEGRITO).wrapping(text::Wrapping::None),
+                text(titulo).fonte_negrito(Tipo::TituloJanela, 13).wrapping(text::Wrapping::None),
                 space::horizontal(),
                 botao(if j.maximizada { "Restaurar" } else { "Maximizar" }, 12, Message::JanelaMaximizar(j.id)),
                 botao("×", 16, Message::JanelaFechar(j.id)),
@@ -2750,10 +2928,10 @@ impl App {
     fn view_escolher_tela(&self) -> Element<'_, Message> {
         let mut telas = row![].spacing(6);
         for aba in Aba::TODAS.into_iter().filter(|&a| self.aba_permitida(a)) {
-            telas = telas.push(button(text(aba.nome()).size(13)).padding([6, 12]).style(button::secondary).on_press(Message::Aba(aba)));
+            telas = telas.push(button(text(aba.nome()).fonte(Tipo::Botoes, 13)).padding([6, 12]).style(button::secondary).on_press(Message::Aba(aba)));
         }
         center(
-            column![text("Escolha a tela desta janela").size(16), telas.wrap()]
+            column![text("Escolha a tela desta janela").fonte(Tipo::Titulos, 16), telas.wrap()]
                 .spacing(12)
                 .align_x(Center),
         )
@@ -2766,13 +2944,13 @@ impl App {
             _ if aba == Aba::Configuracoes => self.view_configuracoes(),
             _ if aba == Aba::Qualidade => self.view_qualidade(),
             None if self.coletando.is_some() => {
-                center(text("Coletando dados do eGestor... (leva cerca de 1 minuto por causa do limite da API)").size(16))
+                center(text("Coletando dados do eGestor... (leva cerca de 1 minuto por causa do limite da API)").fonte(Tipo::Titulos, 16))
                     .into()
             }
             None => center(
                 column![
-                    text("Nenhum dado carregado").size(20),
-                    button("Atualizar do eGestor").on_press(Message::Atualizar).style(button::primary),
+                    text("Nenhum dado carregado").fonte(Tipo::Titulos, 20),
+                    button(text("Atualizar do eGestor").fonte(Tipo::Botoes, 16)).on_press(Message::Atualizar).style(button::primary),
                 ]
                 .spacing(12)
                 .align_x(Center),
@@ -2802,16 +2980,16 @@ impl App {
         };
         let topo = row![
             column![
-                text("Panorama de Injetados").size(26).font(NEGRITO),
-                text("Necessidades de materiais das OPs em aberto — eGestor").size(14),
-                text(sub).size(12).style(text::secondary),
+                text("Panorama de Injetados").fonte_negrito(Tipo::TituloPrincipal, 26),
+                text("Necessidades de materiais das OPs em aberto — eGestor").fonte(Tipo::Subtitulos, 14),
+                text(sub).fonte(Tipo::Pequeno, 12).style(text::secondary),
             ]
             .spacing(2),
             space::horizontal(),
             button(text(if self.escuro { "Tema claro" } else { "Tema escuro" }))
                 .on_press(Message::AlternarTema)
                 .style(button::text),
-            button("Exportar Excel")
+            button(text("Exportar Excel").fonte(Tipo::Botoes, 16))
                 .on_press_maybe(self.analise.as_ref().map(|_| Message::Exportar))
                 .style(button::secondary),
             button(text(if self.coletando.is_some() { "Coletando..." } else { "Atualizar do eGestor" }))
@@ -2826,17 +3004,17 @@ impl App {
             col = col.push(
                 column![
                     progress_bar(0.0..=1.0, p.fracao).girth(8),
-                    text(format!("{}  —  {:.0}%", p.etapa, p.fracao * 100.0)).size(12),
+                    text(format!("{}  —  {:.0}%", p.etapa, p.fracao * 100.0)).fonte(Tipo::Pequeno, 12),
                 ]
                 .spacing(4),
             );
         }
         if let Some((erro, msg)) = &self.status {
             let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
-            let mut linha = row![text(msg.as_str()).size(13).style(estilo)].spacing(10).align_y(Center);
+            let mut linha = row![text(msg.as_str()).fonte(Tipo::Comum, 13).style(estilo)].spacing(10).align_y(Center);
             if let (false, Some(p)) = (*erro, &self.ultimo_excel) {
                 linha = linha.push(
-                    button(text("Abrir planilha").size(12))
+                    button(text("Abrir planilha").fonte(Tipo::Botoes, 12))
                         .padding([2, 10])
                         .on_press(Message::AbrirArquivo(p.clone()))
                         .style(button::secondary),
@@ -2882,12 +3060,12 @@ impl App {
                 _ if self.aberta(aba) => button::secondary,
                 _ => button::text,
             };
-            let b = button(text(rotulo).size(14)).padding([6, 14]).style(estilo);
+            let b = button(text(rotulo).fonte(Tipo::Abas, 14)).padding([6, 14]).style(estilo);
             r = r.push(b.on_press_maybe(self.area.is_some().then_some(Message::Aba(aba))));
         }
         r.push(space::horizontal())
             .push(
-                button(text("Criar janela").size(13))
+                button(text("Criar janela").fonte(Tipo::Botoes, 13))
                     .padding([6, 12])
                     .style(button::secondary)
                     .on_press_maybe(self.area.is_some().then_some(Message::CriarJanela)),
@@ -2895,7 +3073,7 @@ impl App {
             .push({
                 // Ligado fica em destaque, como um interruptor.
                 let ligado = self.area.as_ref().is_some_and(|a| a.magnetizar);
-                button(text("Magnetizar Janelas").size(13))
+                button(text("Magnetizar Janelas").fonte(Tipo::Botoes, 13))
                     .padding([6, 12])
                     .style(if ligado { button::primary } else { button::secondary })
                     .on_press_maybe(self.area.is_some().then_some(Message::AlternarMagnetizar))
@@ -2949,6 +3127,7 @@ impl App {
         let subs = [
             (SubConfig::Geral, "Geral".to_string()),
             (SubConfig::Historico, "Histórico".to_string()),
+            (SubConfig::Fontes, "Fontes".to_string()),
             (SubConfig::Ativos, format!("Usuários ativos{}", if self.ativos.is_empty() { String::new() } else { format!(" ({})", self.ativos.len()) })),
             (SubConfig::Permissoes, match self.pendentes() {
                 0 => "Permissões".to_string(),
@@ -2958,12 +3137,13 @@ impl App {
         let mut abas = row![].spacing(4);
         for (sub, rotulo) in subs.into_iter().filter(|(s, _)| self.sub_permitida(*s)) {
             let estilo: EstiloBotao = if self.cfg_sub == sub { button::secondary } else { button::text };
-            abas = abas.push(button(text(rotulo).size(13)).padding([4, 12]).style(estilo).on_press(Message::ConfigSub(sub)));
+            abas = abas.push(button(text(rotulo).fonte(Tipo::Abas, 13)).padding([4, 12]).style(estilo).on_press(Message::ConfigSub(sub)));
         }
         let corpo = match self.cfg_sub {
             SubConfig::Geral => self.view_config_geral(),
             SubConfig::Historico => self.view_config_historico(),
             SubConfig::Ativos => self.view_config_ativos(),
+            SubConfig::Fontes => self.view_config_fontes(),
             SubConfig::Permissoes => self.view_config_permissoes(),
         };
         column![abas, corpo].spacing(12).into()
@@ -2973,21 +3153,21 @@ impl App {
     fn view_config_permissoes(&self) -> Element<'_, Message> {
         let mut col = column![
             row![
-                text("Contas do Panorama").size(15).font(NEGRITO),
+                text("Contas do Panorama").fonte_negrito(Tipo::Titulos, 15),
                 space::horizontal(),
-                button(text("Atualizar").size(12)).padding([4, 10]).style(button::secondary).on_press(Message::ContasAtualizar),
+                button(text("Atualizar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Message::ContasAtualizar),
             ]
             .align_y(Center),
             text(
                 "Quem cria uma conta só entra depois que você autorizar, e abre só as telas marcadas. \
                  As mudanças valem na hora, inclusive para quem está com o programa aberto."
             )
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .spacing(8);
         if let Some(e) = &self.contas_erro {
-            col = col.push(text(e.as_str()).size(13).style(text::danger));
+            col = col.push(text(e.as_str()).fonte(Tipo::Comum, 13).style(text::danger));
         }
 
         let mut linhas = column![].spacing(6);
@@ -3001,25 +3181,25 @@ impl App {
             if !c.admin {
                 let id = c.id;
                 acoes = acoes.push(if c.aprovado {
-                    button(text("Tirar autorização").size(12))
+                    button(text("Tirar autorização").fonte(Tipo::Botoes, 12))
                         .padding([4, 10])
                         .style(button::secondary)
                         .on_press(Message::ContaAutorizar(id, false))
                 } else {
-                    button(text("Autorizar").size(12)).padding([4, 10]).style(button::success).on_press(Message::ContaAutorizar(id, true))
+                    button(text("Autorizar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::success).on_press(Message::ContaAutorizar(id, true))
                 });
                 acoes = acoes.push(if self.excluir_conta == Some(id) {
                     row![
-                        button(text("Confirmar exclusão").size(12))
+                        button(text("Confirmar exclusão").fonte(Tipo::Botoes, 12))
                             .padding([4, 10])
                             .style(button::danger)
                             .on_press(Message::ContaExcluir(Some(id))),
-                        button(text("Cancelar").size(12)).padding([4, 10]).style(button::text).on_press(Message::ContaExcluir(None)),
+                        button(text("Cancelar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Message::ContaExcluir(None)),
                     ]
                     .spacing(6)
                 } else {
                     row![
-                        button(text(if c.aprovado { "Excluir" } else { "Recusar" }).size(12))
+                        button(text(if c.aprovado { "Excluir" } else { "Recusar" }).fonte(Tipo::Botoes, 12))
                             .padding([4, 10])
                             .style(button::text)
                             .on_press(Message::ContaExcluir(Some(id)))
@@ -3028,21 +3208,21 @@ impl App {
             }
             let topo = row![
                 column![
-                    text(c.usuario.as_str()).size(15).font(NEGRITO),
-                    text(format!("Criada em {}", historico::hora_local(&c.criado_em))).size(11).style(text::secondary),
+                    text(c.usuario.as_str()).fonte_negrito(Tipo::Titulos, 15),
+                    text(format!("Criada em {}", historico::hora_local(&c.criado_em))).fonte(Tipo::Notas, 11).style(text::secondary),
                 ]
                 .spacing(2)
                 .width(260),
-                text(situacao).size(13).style(estilo).width(200),
+                text(situacao).fonte(Tipo::Comum, 13).style(estilo).width(200),
                 space::horizontal(),
                 acoes,
             ]
             .spacing(10)
             .align_y(Center);
 
-            let mut telas = row![text("Telas:").size(12).style(text::secondary)].spacing(14).align_y(Center);
+            let mut telas = row![text("Telas:").fonte(Tipo::Pequeno, 12).style(text::secondary)].spacing(14).align_y(Center);
             for (id_tela, nome) in conta::TELAS {
-                let mut marcador = checkbox(c.pode(id_tela)).label(nome).text_size(12);
+                let mut marcador = checkbox(c.pode(id_tela)).label(nome).text_size(fontes::tamanho(Tipo::Pequeno, 12)).font(fontes::fonte(Tipo::Pequeno));
                 if !c.admin {
                     let id = c.id;
                     marcador = marcador.on_toggle(move |v| Message::ContaTela(id, id_tela, v));
@@ -3050,7 +3230,7 @@ impl App {
                 telas = telas.push(marcador);
             }
             let telas: Element<'_, Message> = if c.admin {
-                column![telas, text("O administrador sempre abre todas as telas, inclusive Permissões.").size(11).style(text::secondary)]
+                column![telas, text("O administrador sempre abre todas as telas, inclusive Permissões.").fonte(Tipo::Notas, 11).style(text::secondary)]
                     .spacing(4)
                     .into()
             } else {
@@ -3059,7 +3239,7 @@ impl App {
             linhas = linhas.push(container(column![topo, telas].spacing(10)).padding([10, 12]).style(container::rounded_box));
         }
         if self.contas.is_empty() && self.contas_erro.is_none() {
-            linhas = linhas.push(text("Carregando...").size(13).style(text::secondary));
+            linhas = linhas.push(text("Carregando...").fonte(Tipo::Comum, 13).style(text::secondary));
         }
         col.push(scrollable(linhas.padding(iced::Padding::ZERO.right(FOLGA_ROLAGEM))).height(Fill)).into()
     }
@@ -3067,13 +3247,13 @@ impl App {
     /// Antes de entrar: entrar numa conta, ou criar uma (a primeira é a do administrador).
     fn view_entrada(&self) -> Element<'_, Message> {
         let titulo = column![
-            text("Panorama de Injetados").size(26).font(NEGRITO),
-            text("Necessidades de materiais das OPs em aberto — eGestor").size(13).style(text::secondary),
+            text("Panorama de Injetados").fonte_negrito(Tipo::TituloPrincipal, 26),
+            text("Necessidades de materiais das OPs em aberto — eGestor").fonte(Tipo::Comum, 13).style(text::secondary),
         ]
         .spacing(2);
 
         if self.verificando {
-            let c = column![titulo, text(format!("Conferindo a sessão em {}...", self.servidor)).size(14)].spacing(16);
+            let c = column![titulo, text(format!("Conferindo a sessão em {}...", self.servidor)).fonte(Tipo::Subtitulos, 14)].spacing(16);
             return center(container(c).padding(24).max_width(460).style(container::rounded_box)).into();
         }
 
@@ -3083,19 +3263,19 @@ impl App {
         if primeira {
             c = c.push(
                 text("Ainda não há nenhuma conta. A conta criada agora será a do administrador: entra direto e é quem autoriza as próximas.")
-                    .size(13)
+                    .fonte(Tipo::Comum, 13)
                     .style(text::warning),
             );
         } else {
             let aba = |rotulo: &'static str, modo: ModoEntrada| {
                 let estilo: EstiloBotao = if self.ent_modo == modo { button::secondary } else { button::text };
-                button(text(rotulo).size(13)).padding([4, 12]).style(estilo).on_press(Message::EntModo(modo))
+                button(text(rotulo).fonte(Tipo::Botoes, 13)).padding([4, 12]).style(estilo).on_press(Message::EntModo(modo))
             };
             c = c.push(row![aba("Entrar", ModoEntrada::Entrar), aba("Criar conta", ModoEntrada::Criar)].spacing(4));
             if criar {
                 c = c.push(
                     text("Depois de criar, o administrador precisa autorizar a sua conta antes do primeiro acesso.")
-                        .size(12)
+                        .fonte(Tipo::Pequeno, 12)
                         .style(text::secondary),
                 );
             }
@@ -3103,7 +3283,7 @@ impl App {
 
         let campo = |rotulo: &'static str, valor: &str, ao_mudar: fn(String) -> Message, segredo: bool| {
             column![
-                text(rotulo).size(12).style(text::secondary),
+                text(rotulo).fonte(Tipo::Pequeno, 12).style(text::secondary),
                 text_input("", valor).on_input(ao_mudar).on_submit(Message::EntEnviar).secure(segredo).padding(8),
             ]
             .spacing(4)
@@ -3120,7 +3300,7 @@ impl App {
             (false, false, _) => "Entrar",
         };
         c = c.push(
-            button(text(rotulo).size(14).width(Fill).align_x(Center))
+            button(text(rotulo).fonte(Tipo::Botoes, 14).width(Fill).align_x(Center))
                 .width(Fill)
                 .padding(10)
                 .style(button::primary)
@@ -3128,10 +3308,10 @@ impl App {
         );
         if let Some((erro, msg)) = &self.ent_status {
             let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
-            c = c.push(text(msg.as_str()).size(13).style(estilo));
+            c = c.push(text(msg.as_str()).fonte(Tipo::Comum, 13).style(estilo));
             if *erro {
                 c = c.push(
-                    button(text("Tentar de novo").size(12)).padding([4, 10]).style(button::secondary).on_press(Message::VerificarDeNovo),
+                    button(text("Tentar de novo").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Message::VerificarDeNovo),
                 );
             }
         }
@@ -3140,20 +3320,20 @@ impl App {
         let digitado = config::normalizar_url(&self.cfg_url);
         let mudou = digitado.as_ref().is_ok_and(|u| *u != config::atual().servidor_url);
         let mut servidor = column![
-            text(format!("Servidor: {}", self.servidor)).size(12).style(text::secondary),
+            text(format!("Servidor: {}", self.servidor)).fonte(Tipo::Pequeno, 12).style(text::secondary),
             row![
                 text_input(&format!("Vazio = {}", config::url_padrao()), &self.cfg_url)
                     .on_input(Message::ConfigUrl)
                     .on_submit(Message::ConfigSalvar)
-                    .size(12),
-                button(text("Salvar").size(12)).padding([4, 10]).style(button::secondary).on_press_maybe(mudou.then_some(Message::ConfigSalvar)),
+                    .fonte(Tipo::Campos, 12),
+                button(text("Salvar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press_maybe(mudou.then_some(Message::ConfigSalvar)),
             ]
             .spacing(6)
             .align_y(Center),
         ]
         .spacing(4);
         if let Err(e) = &digitado {
-            servidor = servidor.push(text(format!("Endereço inválido: {e}")).size(12).style(text::warning));
+            servidor = servidor.push(text(format!("Endereço inválido: {e}")).fonte(Tipo::Pequeno, 12).style(text::warning));
         }
         c = c.push(rule::horizontal(1)).push(servidor);
 
@@ -3173,27 +3353,27 @@ impl App {
         let so_eu = FiltroUsuario::Usuario(self.usuario.clone());
 
         let mut topo = row![
-            pick_list(opcoes, Some(self.hist_filtro.clone()), Message::HistFiltro).text_size(13).width(260),
-            button(text("Só eu").size(12))
+            pick_list(opcoes, Some(self.hist_filtro.clone()), Message::HistFiltro).text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos)).width(260),
+            button(text("Só eu").fonte(Tipo::Botoes, 12))
                 .padding([4, 10])
                 .style(button::secondary)
                 .on_press_maybe((self.hist_filtro != so_eu).then_some(Message::HistFiltro(so_eu))),
-            button(text("Atualizar").size(12)).padding([4, 10]).style(button::secondary).on_press(Message::HistAtualizar),
+            button(text("Atualizar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Message::HistAtualizar),
             space::horizontal(),
         ]
         .spacing(8)
         .align_y(Center);
         topo = topo.push(
             text(if self.hist_carregando { "Carregando...".to_string() } else { format!("{} registros", self.historico.len()) })
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
         );
 
         let mut col = column![topo].spacing(8);
         if let Some(e) = &self.hist_erro {
-            col = col.push(text(format!("Não consegui ler o histórico: {e}")).size(13).style(text::danger));
+            col = col.push(text(format!("Não consegui ler o histórico: {e}")).fonte(Tipo::Comum, 13).style(text::danger));
         }
-        let cab = |t: &'static str| text(t).size(12).font(NEGRITO).style(text::secondary);
+        let cab = |t: &'static str| text(t).fonte_negrito(Tipo::Pequeno, 12).style(text::secondary);
         col = col.push(
             row![cab("Data e hora").width(150), cab("Usuário").width(150), cab("Computador").width(200), cab("Ação").width(Fill)]
                 .spacing(10)
@@ -3211,10 +3391,10 @@ impl App {
             linhas = linhas.push(
                 container(
                     row![
-                        text(historico::hora_local(&r.em)).size(12).width(150),
-                        text(r.usuario.clone().unwrap_or_else(|| "—".into())).size(12).width(150),
-                        text(computador).size(12).width(200),
-                        text(historico::descrever(r, produtos)).size(12).width(Fill),
+                        text(historico::hora_local(&r.em)).fonte(Tipo::Pequeno, 12).width(150),
+                        text(r.usuario.clone().unwrap_or_else(|| "—".into())).fonte(Tipo::Pequeno, 12).width(150),
+                        text(computador).fonte(Tipo::Pequeno, 12).width(200),
+                        text(historico::descrever(r, produtos)).fonte(Tipo::Pequeno, 12).width(Fill),
                     ]
                     .spacing(10),
                 )
@@ -3223,11 +3403,11 @@ impl App {
             );
         }
         if self.historico.is_empty() && !self.hist_carregando && self.hist_erro.is_none() {
-            linhas = linhas.push(text("Nenhuma ação registrada.").size(13).style(text::secondary));
+            linhas = linhas.push(text("Nenhuma ação registrada.").fonte(Tipo::Comum, 13).style(text::secondary));
         }
         if !self.hist_fim && !self.historico.is_empty() {
             linhas = linhas.push(
-                button(text("Carregar mais").size(12))
+                button(text("Carregar mais").fonte(Tipo::Botoes, 12))
                     .padding([4, 12])
                     .style(button::secondary)
                     .on_press_maybe((!self.hist_carregando).then_some(Message::HistMais)),
@@ -3239,18 +3419,18 @@ impl App {
     fn view_config_ativos(&self) -> Element<'_, Message> {
         let mut col = column![
             row![
-                text(format!("{} panorama(s) aberto(s) agora", self.ativos.len())).size(15).font(NEGRITO),
+                text(format!("{} panorama(s) aberto(s) agora", self.ativos.len())).fonte_negrito(Tipo::Titulos, 15),
                 space::horizontal(),
-                button(text("Atualizar").size(12)).padding([4, 10]).style(button::secondary).on_press(Message::AtivosAtualizar),
+                button(text("Atualizar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Message::AtivosAtualizar),
             ]
             .align_y(Center),
-            text("A lista se atualiza sozinha quando alguém abre ou fecha o programa.").size(12).style(text::secondary),
+            text("A lista se atualiza sozinha quando alguém abre ou fecha o programa.").fonte(Tipo::Pequeno, 12).style(text::secondary),
         ]
         .spacing(8);
         if let Some(e) = &self.ativos_erro {
-            col = col.push(text(format!("Não consegui ler os usuários ativos: {e}")).size(13).style(text::danger));
+            col = col.push(text(format!("Não consegui ler os usuários ativos: {e}")).fonte(Tipo::Comum, 13).style(text::danger));
         }
-        let cab = |t: &'static str| text(t).size(12).font(NEGRITO).style(text::secondary);
+        let cab = |t: &'static str| text(t).fonte_negrito(Tipo::Pequeno, 12).style(text::secondary);
         col = col.push(
             row![cab("Usuário").width(200), cab("Computador").width(200), cab("IP").width(150), cab("Aberto desde").width(Fill)]
                 .spacing(10)
@@ -3266,10 +3446,10 @@ impl App {
             linhas = linhas.push(
                 container(
                     row![
-                        text(usuario).size(13).width(200),
-                        text(c.maquina.clone().unwrap_or_else(|| "—".into())).size(13).width(200),
-                        text(c.ip.clone().unwrap_or_else(|| "—".into())).size(13).width(150),
-                        text(historico::hora_local(&c.conectado_em)).size(13).width(Fill),
+                        text(usuario).fonte(Tipo::Comum, 13).width(200),
+                        text(c.maquina.clone().unwrap_or_else(|| "—".into())).fonte(Tipo::Comum, 13).width(200),
+                        text(c.ip.clone().unwrap_or_else(|| "—".into())).fonte(Tipo::Comum, 13).width(150),
+                        text(historico::hora_local(&c.conectado_em)).fonte(Tipo::Comum, 13).width(Fill),
                     ]
                     .spacing(10),
                 )
@@ -3280,25 +3460,98 @@ impl App {
         col.push(scrollable(linhas.padding(iced::Padding::ZERO.right(FOLGA_ROLAGEM))).height(Fill)).into()
     }
 
+    /// Fonte e tamanho de cada tipo de texto, com um exemplo de como fica.
+    fn view_config_fontes(&self) -> Element<'_, Message> {
+        let escolhidas = self.area.as_ref().map(|a| a.fontes.clone()).unwrap_or_default();
+        let topo = row![
+            column![
+                text("Fontes").fonte_negrito(Tipo::Titulos, 18),
+                text("Fonte e tamanho de cada tipo de texto. Valem na hora, em todas as telas, e ficam guardados na sua conta.")
+                    .fonte(Tipo::Comum, 13)
+                    .style(text::secondary),
+            ]
+            .spacing(4),
+            space::horizontal(),
+            button(text("Voltar tudo ao padrão").fonte(Tipo::Botoes, 12))
+                .style(button::secondary)
+                .on_press_maybe((!escolhidas.vazia()).then_some(Message::FontesPadrao)),
+        ]
+        .spacing(8)
+        .align_y(Center);
+
+        let cabecalho = row![
+            text("Tipo de texto").fonte_negrito(Tipo::CabecalhoTabela, 12).width(230),
+            text("Como fica").fonte_negrito(Tipo::CabecalhoTabela, 12).width(Fill),
+            text("Fonte").fonte_negrito(Tipo::CabecalhoTabela, 12).width(260),
+            text("Tamanho").fonte_negrito(Tipo::CabecalhoTabela, 12).width(90),
+        ]
+        .spacing(12);
+        let mut linhas = column![cabecalho, rule::horizontal(1)].spacing(8);
+        for t in fontes::Tipo::TODOS {
+            let e = escolhidas.de(t);
+            let exemplo = text(t.exemplo()).wrapping(text::Wrapping::None);
+            let exemplo = if t.negrito() {
+                exemplo.fonte_negrito(t, t.tamanho_padrao())
+            } else {
+                exemplo.fonte(t, t.tamanho_padrao())
+            };
+            let familia: Element<'_, Message> = match &self.fontes_instaladas {
+                Some(opcoes) => pick_list(&opcoes[..], Some(fontes::OpcaoFamilia(e.familia.clone())), move |f| {
+                    Message::FonteFamilia(t, f)
+                })
+                .text_size(fontes::tamanho(Tipo::Campos, 13))
+                .font(fontes::fonte(Tipo::Campos))
+                .width(260)
+                .into(),
+                None => text("Lendo as fontes instaladas...").fonte(Tipo::Pequeno, 12).style(text::secondary).width(260).into(),
+            };
+            let mudou = e.familia.is_some() || e.tamanho != t.tamanho_padrao();
+            linhas = linhas.push(
+                row![
+                    column![
+                        text(t.nome()).fonte_negrito(Tipo::Comum, 13),
+                        text(if mudou {
+                            format!("Padrão: {}", t.tamanho_padrao())
+                        } else {
+                            "No padrão".to_string()
+                        })
+                        .fonte(Tipo::Notas, 11)
+                        .style(text::secondary),
+                    ]
+                    .width(230),
+                    container(exemplo).width(Fill).clip(true),
+                    familia,
+                    pick_list(fontes::tamanhos(), Some(e.tamanho), move |n| Message::FonteTamanho(t, n))
+                        .text_size(fontes::tamanho(Tipo::Campos, 13))
+                        .font(fontes::fonte(Tipo::Campos))
+                        .width(90),
+                ]
+                .spacing(12)
+                .align_y(Center),
+            );
+        }
+        column![topo, rolagem(linhas).height(Fill)].spacing(16).into()
+    }
+
     fn view_config_geral<'a>(&'a self) -> Element<'a, Message> {
         let digitado = config::normalizar_url(&self.cfg_url);
         let mudou = digitado.as_ref().is_ok_and(|u| *u != config::atual().servidor_url);
         let conexao = if self.conectado {
-            text(format!("Conectado a {}", self.servidor)).size(13).style(text::success)
+            text(format!("Conectado a {}", self.servidor)).fonte(Tipo::Comum, 13).style(text::success)
         } else {
-            text(format!("Sem conexão com {}", self.servidor)).size(13).style(text::danger)
+            text(format!("Sem conexão com {}", self.servidor)).fonte(Tipo::Comum, 13).style(text::danger)
         };
 
         let mut servidor = column![
-            text("Servidor").size(18).font(NEGRITO),
-            text("Endereço do biplas_server_claude, sem o /api. Ex.: http://192.168.0.10:3000").size(13).style(text::secondary),
+            text("Servidor").fonte_negrito(Tipo::Titulos, 18),
+            text("Endereço do biplas_server_claude, sem o /api. Ex.: http://192.168.0.10:3000").fonte(Tipo::Comum, 13).style(text::secondary),
             row![
                 text_input(&format!("Vazio = {}", config::url_padrao()), &self.cfg_url)
                     .on_input(Message::ConfigUrl)
                     .on_submit(Message::ConfigSalvar)
                     .width(420),
-                button("Salvar").style(button::primary).on_press_maybe(mudou.then_some(Message::ConfigSalvar)),
-                button("Usar padrão")
+                button(text("Salvar").fonte(Tipo::Botoes, 16)).style(button::primary).on_press_maybe(mudou.then_some(Message::ConfigSalvar)),
+                button(text("Usar padrão").fonte(Tipo::Botoes, 16))
                     .style(button::secondary)
                     .on_press_maybe(config::atual().servidor_url.is_some().then_some(Message::ConfigPadrao)),
             ]
@@ -3308,11 +3561,11 @@ impl App {
         ]
         .spacing(8);
         if let Err(e) = &digitado {
-            servidor = servidor.push(text(format!("Endereço inválido: {e}")).size(13).style(text::warning));
+            servidor = servidor.push(text(format!("Endereço inválido: {e}")).fonte(Tipo::Comum, 13).style(text::warning));
         }
         if let Some((erro, msg)) = &self.cfg_status {
             let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
-            servidor = servidor.push(text(msg.as_str()).size(13).style(estilo));
+            servidor = servidor.push(text(msg.as_str()).fonte(Tipo::Comum, 13).style(estilo));
         }
 
         let papel = match &self.conta {
@@ -3328,28 +3581,28 @@ impl App {
             None => String::new(),
         };
         let usuario = column![
-            text("Conta").size(18).font(NEGRITO),
+            text("Conta").fonte_negrito(Tipo::Titulos, 18),
             row![
-                text(format!("Conectado como {}", self.usuario)).size(15),
+                text(format!("Conectado como {}", self.usuario)).fonte(Tipo::Titulos, 15),
                 space::horizontal(),
-                button("Sair da conta").style(button::secondary).on_press(Message::Sair),
+                button(text("Sair da conta").fonte(Tipo::Botoes, 16)).style(button::secondary).on_press(Message::Sair),
             ]
             .align_y(Center),
-            text(papel).size(13).style(text::secondary),
+            text(papel).fonte(Tipo::Comum, 13).style(text::secondary),
             text("É o nome que aparece no histórico e em Usuários ativos, e cada conta tem a sua configuração de colunas.")
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
             text(format!(
                 "Computador: {}  ·  IP: {}",
                 config::maquina(),
                 self.ip_local.as_deref().unwrap_or("não identificado"),
             ))
-            .size(13),
+            .fonte(Tipo::Comum, 13),
         ]
         .spacing(8);
 
         let rodape = text(format!("Configurações deste computador, guardadas em {}", config::caminho().display()))
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary);
 
         let cartao = |c: Column<'a, Message>| container(c).padding(16).style(container::rounded_box);
@@ -3393,7 +3646,7 @@ impl App {
             let custo = n.custo_falta();
             lista = lista.push(
                 column![
-                    button(text(n.descricao.as_str()).size(13))
+                    button(text(n.descricao.as_str()).fonte(Tipo::Botoes, 13))
                         .padding(0)
                         .style(button::text)
                         .on_press(Message::VerMaterial(n.cod_insumo)),
@@ -3406,7 +3659,7 @@ impl App {
                             fmt::moeda(custo),
                             if n.categoria == "Clientes" { "  ·  fornecido pelo cliente" } else { "" }
                         ))
-                        .size(12)
+                        .fonte(Tipo::Pequeno, 12)
                         .width(330),
                     ]
                     .spacing(10)
@@ -3426,7 +3679,7 @@ impl App {
             alertas = alertas.push(linha_alerta(al));
         }
         if a.res.alertas.iter().all(|x| x.gravidade != "ALTA") {
-            alertas = alertas.push(text("Nenhum alerta de gravidade ALTA.").size(13).style(text::success));
+            alertas = alertas.push(text("Nenhum alerta de gravidade ALTA.").fonte(Tipo::Comum, 13).style(text::success));
         }
 
         let mut por_peso: Vec<(&Op, f64)> = a.ops.iter().map(|o| (o, o.peso(&a.produtos))).collect();
@@ -3436,13 +3689,13 @@ impl App {
         for (o, p) in por_peso.iter().take(8) {
             pesadas = pesadas.push(
                 row![
-                    button(text(format!("OP {}", o.codigo)).size(13))
+                    button(text(format!("OP {}", o.codigo)).fonte(Tipo::Botoes, 13))
                         .padding(0)
                         .style(button::text)
                         .on_press(Message::VerOp(o.codigo))
                         .width(80),
                     progress_bar(0.0..=max_peso as f32, *p as f32).girth(10),
-                    text(format!("{} kg", fmt::num(*p, 1))).size(12).width(90).align_x(Right),
+                    text(format!("{} kg", fmt::num(*p, 1))).fonte(Tipo::Pequeno, 12).width(90).align_x(Right),
                 ]
                 .spacing(8)
                 .align_y(Center),
@@ -3513,7 +3766,7 @@ impl App {
                 .on_input(Message::BuscaNec)
                 .width(420),
             space::horizontal(),
-            text(format!("{} materiais  ·  custo das faltas listadas: {}", linhas.len(), fmt::moeda(custo_total))).size(13),
+            text(format!("{} materiais  ·  custo das faltas listadas: {}", linhas.len(), fmt::moeda(custo_total))).fonte(Tipo::Comum, 13),
             botao_filtro(Tabela::Necessidades, self.modo_filtro_nec, self.ativos_nec()),
             self.botao_perfis(Tabela::Necessidades),
             button(text(if self.modo_simulacoes {
@@ -3521,7 +3774,7 @@ impl App {
             } else {
                 format!("Simulações ({})", self.simulacoes.len())
             })
-            .size(13))
+            .fonte(Tipo::Comum, 13))
             .style(if self.modo_simulacoes { button::primary } else { button::secondary })
             .on_press(Message::ModoSimulacoes(!self.modo_simulacoes)),
             botao_config_colunas(self.modo_config_nec, Message::ModoConfigNec(!self.modo_config_nec)),
@@ -3572,7 +3825,7 @@ impl App {
             }
             None => {
                 tela = tela.push(container(tabela).height(Fill));
-                tela = tela.push(text("Clique num material para ver em quais OPs e produtos ele é usado.").size(12).style(text::secondary));
+                tela = tela.push(text("Clique num material para ver em quais OPs e produtos ele é usado.").fonte(Tipo::Pequeno, 12).style(text::secondary));
             }
         }
         tela.into()
@@ -3618,19 +3871,19 @@ impl App {
         let categoria = pick_list(filtro::opcoes(categorias), Some(Opcao(f.categoria.clone())), move |o: Opcao<String>| {
             acao(AcaoFiltro::Categoria(o.0))
         })
-        .text_size(13)
+        .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
         .width(Fill);
         let tipo = pick_list(filtro::opcoes(TipoUso::TODOS), Some(Opcao(f.tipo)), move |o: Opcao<TipoUso>| {
             acao(AcaoFiltro::Tipo(o.0))
         })
-        .text_size(13)
+        .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
         .width(Fill);
         let prefixo = text_input("Ex.: 21; 20 (pesquisa múltipla) ou 21 (pesquisa única)", &f.prefixo)
             .on_input(move |s| acao(AcaoFiltro::Prefixo(s)))
-            .size(13)
+            .fonte(Tipo::Campos, 13)
             .width(Fill);
         let escolhidas = iced::widget::Row::with_children(f.tags.iter().map(|t| {
-            button(text(format!("{t}  ×")).size(12))
+            button(text(format!("{t}  ×")).fonte(Tipo::Botoes, 12))
                 .padding([2, 8])
                 .style(button::secondary)
                 .on_press(acao(AcaoFiltro::RemoverTag(t.clone())))
@@ -3640,13 +3893,13 @@ impl App {
         .wrap();
         let nova_tag = pick_list(tags_livres, None::<String>, move |t| acao(AcaoFiltro::AdicionarTag(t)))
             .placeholder("Adicionar tag...")
-            .text_size(13)
+            .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
             .width(Fill);
 
         let mut col = column![
-            text("Filtro de busca").size(15).font(NEGRITO),
+            text("Filtro de busca").fonte_negrito(Tipo::Titulos, 15),
             text("Vale junto com a barra de busca. Itens precisam atender a todos os campos preenchidos.")
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
             campo_filtro("Categoria", categoria),
             campo_filtro("Código próprio começa com (2 primeiros dígitos)", prefixo),
@@ -3661,7 +3914,7 @@ impl App {
 
         col = match tabela {
             Tabela::Necessidades => col.push(column![
-                campo_filtro("Ordenar", pick_list(OrdemNec::TODAS, Some(self.ordem_nec), Message::OrdemNec).text_size(13).width(Fill)),
+                campo_filtro("Ordenar", pick_list(OrdemNec::TODAS, Some(self.ordem_nec), Message::OrdemNec).text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos)).width(Fill)),
                 toggler(self.so_faltas).label("Somente com falta").on_toggle(Message::SoFaltas),
                 toggler(self.juntar_locais_nec).label("Juntar locais (almoxarifado, transformação...)").on_toggle(Message::JuntarLocaisNec),
             ]
@@ -3675,7 +3928,7 @@ impl App {
         };
         col = col.push(rule::horizontal(1));
         col = col.push(
-            button(text("Limpar filtros").size(13))
+            button(text("Limpar filtros").fonte(Tipo::Botoes, 13))
                 .style(button::secondary)
                 .on_press_maybe((ativos > 0).then_some(Message::LimparFiltros(tabela))),
         );
@@ -3699,8 +3952,8 @@ impl App {
         let campo = |rotulo: &'a str, ponta: Ponta, data: chrono::NaiveDate| {
             let ativo = aberto.is_some_and(|c| c.ponta == ponta);
             column![
-                text(rotulo).size(12).style(text::secondary),
-                button(text(format!("{}  ▾", consumo::data_br(data))).size(13))
+                text(rotulo).fonte(Tipo::Pequeno, 12).style(text::secondary),
+                button(text(format!("{}  ▾", consumo::data_br(data))).fonte(Tipo::Botoes, 13))
                     .width(Fill)
                     .style(if ativo { button::primary } else { button::secondary })
                     .on_press(acao(AcaoPeriodo::Calendario(ponta))),
@@ -3709,7 +3962,7 @@ impl App {
             .width(Fill)
         };
         let bases = row(BaseData::TODAS.iter().map(|&b| {
-            button(text(b.rotulo()).size(12))
+            button(text(b.rotulo()).fonte(Tipo::Botoes, 12))
                 .padding([2, 8])
                 .style(if b == base { button::primary } else { button::secondary })
                 .on_press(acao(AcaoPeriodo::Base(b)))
@@ -3723,7 +3976,7 @@ impl App {
         let datas = row![campo("De", Ponta::Inicio, periodo.de), campo("Até", Ponta::Fim, periodo.ate)].spacing(8);
         let atalhos = iced::widget::Row::with_children(Atalho::TODOS.iter().map(|&at| {
             let igual = at.periodo(consumo::hoje()) == periodo;
-            button(text(at.rotulo()).size(12))
+            button(text(at.rotulo()).fonte(Tipo::Botoes, 12))
                 .padding([2, 8])
                 .style(if igual { button::primary } else { button::secondary })
                 .on_press(acao(AcaoPeriodo::Atalho(at)))
@@ -3734,11 +3987,11 @@ impl App {
         .vertical_spacing(6);
 
         let mut col = column![
-            text("Venda por Período").size(14).font(NEGRITO),
+            text("Venda por Período").fonte_negrito(Tipo::Subtitulos, 14),
             text(format!("{explicacao} Itens que entram na composição de outros somam o consumo de tudo que os usa, em todos os níveis."))
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
-            column![text("Período pela").size(12).style(text::secondary), bases].spacing(4),
+            column![text("Período pela").fonte(Tipo::Pequeno, 12).style(text::secondary), bases].spacing(4),
             datas,
         ]
         .spacing(8);
@@ -3756,10 +4009,10 @@ impl App {
         }
         col = col.push(atalhos);
         let resumo = match &a.vendas_concluidas {
-            None => text("O servidor ainda não guarda os pedidos concluídos: atualize o servidor.").size(12).style(text::warning),
+            None => text("O servidor ainda não guarda os pedidos concluídos: atualize o servidor.").fonte(Tipo::Pequeno, 12).style(text::warning),
             Some(v) => {
                 let n = v.iter().filter(|v| base.data(v).is_some_and(|d| periodo.contem(d))).count();
-                text(format!("{n} pedidos concluídos de {}.", periodo.texto())).size(12).style(text::secondary)
+                text(format!("{n} pedidos concluídos de {}.", periodo.texto())).fonte(Tipo::Pequeno, 12).style(text::secondary)
             }
         };
         col.push(resumo).into()
@@ -3777,7 +4030,7 @@ impl App {
             (false, None) => "Perfil de visualização".to_string(),
         };
         let estilo: EstiloBotao = if p.aberto || em_uso.is_some() { button::primary } else { button::secondary };
-        button(text(rotulo).size(13)).style(estilo).on_press(Message::ModoPerfis(tabela, !p.aberto)).into()
+        button(text(rotulo).fonte(Tipo::Botoes, 13)).style(estilo).on_press(Message::ModoPerfis(tabela, !p.aberto)).into()
     }
 
     /// Painel lateral "Perfil de visualização": salvar os filtros e as colunas de agora
@@ -3787,12 +4040,12 @@ impl App {
         let em_uso = self.perfil_em_uso(tabela);
         let pode_criar = !p.enviando && !p.nome.trim().is_empty();
         let mut col = column![
-            text("Perfil de visualização").size(15).font(NEGRITO),
+            text("Perfil de visualização").fonte_negrito(Tipo::Titulos, 15),
             text(
                 "Guarde os filtros e as colunas (ordem, visibilidade e cores) desta aba com um nome, \
                  para voltar a eles quando quiser. Só você vê os seus perfis."
             )
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
             rule::horizontal(1),
             campo_filtro(
@@ -3801,9 +4054,9 @@ impl App {
                     text_input("Nome do perfil...", &p.nome)
                         .on_input(move |s| Message::PerfilNome(tabela, s))
                         .on_submit_maybe(pode_criar.then_some(Message::PerfilCriar(tabela)))
-                        .size(13)
+                        .fonte(Tipo::Campos, 13)
                         .width(Fill),
-                    button(text("Salvar").size(13)).on_press_maybe(pode_criar.then_some(Message::PerfilCriar(tabela))),
+                    button(text("Salvar").fonte(Tipo::Botoes, 13)).on_press_maybe(pode_criar.then_some(Message::PerfilCriar(tabela))),
                 ]
                 .spacing(6)
                 .align_y(Center),
@@ -3811,51 +4064,51 @@ impl App {
         ]
         .spacing(12);
         if let Some(e) = &p.erro {
-            col = col.push(text(e.as_str()).size(12).style(text::danger));
+            col = col.push(text(e.as_str()).fonte(Tipo::Pequeno, 12).style(text::danger));
         }
         col = col.push(rule::horizontal(1));
-        col = col.push(text(format!("Meus perfis ({})", p.lista.len())).size(13).font(NEGRITO));
+        col = col.push(text(format!("Meus perfis ({})", p.lista.len())).fonte_negrito(Tipo::Comum, 13));
         if p.lista.is_empty() {
-            col = col.push(text("Você ainda não tem perfis nesta aba.").size(12).style(text::secondary));
+            col = col.push(text("Você ainda não tem perfis nesta aba.").fonte(Tipo::Pequeno, 12).style(text::secondary));
         } else {
             col = col.push(
-                text_input("Buscar perfil...", &p.busca).on_input(move |s| Message::PerfilBusca(tabela, s)).size(13).width(Fill),
+                text_input("Buscar perfil...", &p.busca).on_input(move |s| Message::PerfilBusca(tabela, s)).fonte(Tipo::Campos, 13).width(Fill),
             );
         }
         let busca = Busca::nova(&p.busca);
         let achados: Vec<&Perfil> = p.lista.iter().filter(|x| busca.nota([x.nome.as_str()]).is_some()).collect();
         if achados.is_empty() && !p.lista.is_empty() {
-            col = col.push(text("Nenhum perfil com esse nome.").size(12).style(text::secondary));
+            col = col.push(text("Nenhum perfil com esse nome.").fonte(Tipo::Pequeno, 12).style(text::secondary));
         }
         for perfil in achados {
             let id = perfil.id;
             let situacao = match em_uso {
-                Some((x, false)) if x.id == id => Some(text("em uso").size(11).style(text::success)),
-                Some((x, true)) if x.id == id => Some(text("em uso, com mudanças").size(11).style(text::warning)),
+                Some((x, false)) if x.id == id => Some(text("em uso").fonte(Tipo::Notas, 11).style(text::success)),
+                Some((x, true)) if x.id == id => Some(text("em uso, com mudanças").fonte(Tipo::Notas, 11).style(text::warning)),
                 _ => None,
             };
-            let mut titulo = row![text(perfil.nome.as_str()).size(13).font(NEGRITO), space::horizontal()].spacing(6).align_y(Center);
+            let mut titulo = row![text(perfil.nome.as_str()).fonte_negrito(Tipo::Comum, 13), space::horizontal()].spacing(6).align_y(Center);
             if let Some(s) = situacao {
                 titulo = titulo.push(s);
             }
             let livre = !p.enviando;
             let acoes = if p.excluir == Some(id) {
                 row![
-                    text("Excluir este perfil?").size(12),
+                    text("Excluir este perfil?").fonte(Tipo::Pequeno, 12),
                     space::horizontal(),
-                    button(text("Excluir").size(12))
+                    button(text("Excluir").fonte(Tipo::Botoes, 12))
                         .style(button::danger)
                         .on_press_maybe(livre.then_some(Message::PerfilExcluir(tabela, Some(id)))),
-                    button(text("Cancelar").size(12)).style(button::secondary).on_press(Message::PerfilExcluir(tabela, None)),
+                    button(text("Cancelar").fonte(Tipo::Botoes, 12)).style(button::secondary).on_press(Message::PerfilExcluir(tabela, None)),
                 ]
             } else {
                 row![
-                    button(text("Aplicar").size(12)).on_press(Message::PerfilAplicar(tabela, id)),
-                    button(text("Atualizar").size(12))
+                    button(text("Aplicar").fonte(Tipo::Botoes, 12)).on_press(Message::PerfilAplicar(tabela, id)),
+                    button(text("Atualizar").fonte(Tipo::Botoes, 12))
                         .style(button::secondary)
                         .on_press_maybe(livre.then_some(Message::PerfilAtualizar(tabela, id))),
                     space::horizontal(),
-                    button(text("Excluir").size(12))
+                    button(text("Excluir").fonte(Tipo::Botoes, 12))
                         .style(button::secondary)
                         .on_press_maybe(livre.then_some(Message::PerfilExcluir(tabela, Some(id)))),
                 ]
@@ -3864,7 +4117,7 @@ impl App {
             .align_y(Center);
             col = col.push(
                 container(
-                    column![titulo, text(resumo_perfil(tabela, perfil)).size(11).style(text::secondary), acoes].spacing(6),
+                    column![titulo, text(resumo_perfil(tabela, perfil)).fonte(Tipo::Notas, 11).style(text::secondary), acoes].spacing(6),
                 )
                 .padding(8)
                 .width(Fill)
@@ -3872,7 +4125,7 @@ impl App {
             );
         }
         col = col.push(
-            text("\"Atualizar\" troca o que o perfil guarda pelos filtros e colunas de agora.").size(11).style(text::secondary),
+            text("\"Atualizar\" troca o que o perfil guarda pelos filtros e colunas de agora.").fonte(Tipo::Notas, 11).style(text::secondary),
         );
 
         container(scrollable(col.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill))
@@ -3887,22 +4140,22 @@ impl App {
     fn view_simulacoes<'a>(&'a self, a: &'a Analise) -> Element<'a, Message> {
         let qtd = fmt::ler_qtd(&self.qtd_sim);
         let mut col = column![
-            text("Simulações").size(15).font(NEGRITO),
+            text("Simulações").fonte_negrito(Tipo::Titulos, 15),
             text(
                 "Produto e quantidade que ainda não viraram OP. Subprodutos usam primeiro o estoque que sobra depois \
                  das OPs; só a parte que faltar desce até a matéria-prima. Salvo automaticamente."
             )
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
             row![
                 text_input("Buscar item por código ou nome...", &self.busca_sim)
                     .on_input(Message::SimBusca)
-                    .size(13)
+                    .fonte(Tipo::Campos, 13)
                     .width(Fill),
                 text_input("Qtd.", &self.qtd_sim)
                     .on_input(Message::SimQtd)
                     .on_submit(Message::SimCriar)
-                    .size(13)
+                    .fonte(Tipo::Campos, 13)
                     .width(90),
             ]
             .spacing(6),
@@ -3910,20 +4163,20 @@ impl App {
         .spacing(8);
 
         if a.composicoes.is_none() {
-            col = col.push(text(AVISO_SEM_COMPOSICOES).size(12).style(text::warning));
+            col = col.push(text(AVISO_SEM_COMPOSICOES).fonte(Tipo::Pequeno, 12).style(text::warning));
         }
 
         if self.sim_item.is_none() && !self.busca_sim.trim().is_empty() {
             let itens = simulacao::buscar_itens(a, &self.busca_sim, MAX_RESULTADOS_BUSCA_SIM);
             if itens.is_empty() && a.composicoes.is_some() {
-                col = col.push(text("Nenhum item com composição encontrado.").size(12).style(text::secondary));
+                col = col.push(text("Nenhum item com composição encontrado.").fonte(Tipo::Pequeno, 12).style(text::secondary));
             }
             for p in itens {
                 col = col.push(
                     button(
                         column![
-                            text(p.descricao.as_str()).size(12),
-                            text(format!("Cód. {}  ·  {}", p.codigo, p.codigo_proprio)).size(11).style(text::secondary),
+                            text(p.descricao.as_str()).fonte(Tipo::Pequeno, 12),
+                            text(format!("Cód. {}  ·  {}", p.codigo, p.codigo_proprio)).fonte(Tipo::Notas, 11).style(text::secondary),
                         ]
                         .spacing(1),
                     )
@@ -3936,10 +4189,10 @@ impl App {
         }
 
         if !self.qtd_sim.trim().is_empty() && qtd.is_none() {
-            col = col.push(text("Quantidade inválida.").size(12).style(text::danger));
+            col = col.push(text("Quantidade inválida.").fonte(Tipo::Pequeno, 12).style(text::danger));
         }
         col = col.push(
-            button(text("Criar simulação").size(13))
+            button(text("Criar simulação").fonte(Tipo::Botoes, 13))
                 .style(button::primary)
                 .on_press_maybe((self.sim_item.is_some() && qtd.is_some()).then_some(Message::SimCriar)),
         );
@@ -3947,7 +4200,7 @@ impl App {
 
         let mut lista = column![].spacing(8);
         if self.simulacoes.is_empty() {
-            lista = lista.push(text("Nenhuma simulação criada.").size(12).style(text::secondary));
+            lista = lista.push(text("Nenhuma simulação criada.").fonte(Tipo::Pequeno, 12).style(text::secondary));
         }
         for s in &self.simulacoes {
             lista = lista.push(self.view_simulacao(a, s));
@@ -3966,8 +4219,7 @@ impl App {
 
         let mut col = column![
             text(produto.map_or_else(|| format!("Item {} (fora do cadastro)", s.cod_produto), |p| p.descricao.clone()))
-                .size(13)
-                .font(NEGRITO),
+                .fonte_negrito(Tipo::Comum, 13),
             row![
                 text(format!(
                     "{} {}  ·  {} itens",
@@ -3975,14 +4227,14 @@ impl App {
                     produto.map_or("", |p| p.unidade.as_str()),
                     consumos.len()
                 ))
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
                 space::horizontal(),
-                button(text(if aberta { "Ocultar" } else { "Ver consumo" }).size(12))
+                button(text(if aberta { "Ocultar" } else { "Ver consumo" }).fonte(Tipo::Botoes, 12))
                     .padding([2, 8])
                     .style(button::secondary)
                     .on_press(Message::SimVer(s.id)),
-                button(text("Excluir").size(12)).padding([2, 8]).style(button::danger).on_press(Message::SimExcluir(s.id)),
+                button(text("Excluir").fonte(Tipo::Botoes, 12)).padding([2, 8]).style(button::danger).on_press(Message::SimExcluir(s.id)),
             ]
             .spacing(6)
             .align_y(Center),
@@ -3990,7 +4242,7 @@ impl App {
         .spacing(4);
 
         if !tem_composicao {
-            col = col.push(text("Sem composição cadastrada: não entra no cálculo.").size(12).style(text::danger));
+            col = col.push(text("Sem composição cadastrada: não entra no cálculo.").fonte(Tipo::Pequeno, 12).style(text::danger));
         }
         if aberta {
             for c in consumos {
@@ -3999,14 +4251,14 @@ impl App {
                     (true, false) => "subproduto: sai do estoque".to_string(),
                     (false, _) => String::new(),
                 };
-                let mut nome = column![text(c.descricao.as_str()).size(12)];
+                let mut nome = column![text(c.descricao.as_str()).fonte(Tipo::Pequeno, 12)];
                 if !detalhe.is_empty() {
-                    nome = nome.push(text(detalhe).size(11).style(text::secondary));
+                    nome = nome.push(text(detalhe).fonte(Tipo::Notas, 11).style(text::secondary));
                 }
                 col = col.push(
                     row![
                         nome.width(Fill),
-                        text(format!("{} {}", fmt::num(c.qtd, 3), c.unidade)).size(12),
+                        text(format!("{} {}", fmt::num(c.qtd, 3), c.unidade)).fonte(Tipo::Pequeno, 12),
                     ]
                     .spacing(8),
                 );
@@ -4033,25 +4285,25 @@ impl App {
         tags.dedup();
 
         let controles = row![
-            text("Grupo de OPs").size(14).font(NEGRITO),
+            text("Grupo de OPs").fonte_negrito(Tipo::Subtitulos, 14),
             text_input("Nº das OPs (ex.: 1323, 1325) + Enter", &self.entrada_grupo)
                 .on_input(Message::GrupoEntrada)
                 .on_submit(Message::GrupoAdicionarEntrada)
-                .size(13)
+                .fonte(Tipo::Campos, 13)
                 .width(260),
-            button(text("Adicionar").size(13))
+            button(text("Adicionar").fonte(Tipo::Botoes, 13))
                 .style(button::secondary)
                 .on_press_maybe((!self.entrada_grupo.trim().is_empty()).then_some(Message::GrupoAdicionarEntrada)),
             pick_list(opcoes, None::<OpcaoOp>, Message::GrupoAdicionarOp)
                 .placeholder("Escolher OP da lista...")
-                .text_size(13)
+                .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
                 .width(330),
             pick_list(tags, None::<String>, Message::GrupoAdicionarTag)
                 .placeholder("Adicionar OPs por tag...")
-                .text_size(13)
+                .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
                 .width(220),
             space::horizontal(),
-            button(text("Limpar grupo").size(13))
+            button(text("Limpar grupo").fonte(Tipo::Botoes, 13))
                 .style(button::danger)
                 .on_press_maybe((!self.grupo_ops.is_empty()).then_some(Message::GrupoLimpar)),
         ]
@@ -4065,7 +4317,7 @@ impl App {
                     "Nenhuma OP no grupo — mostrando a necessidade GERAL de todas as {} OPs em aberto.",
                     a.ops.len()
                 ))
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
             );
         } else {
@@ -4075,7 +4327,7 @@ impl App {
             let mut chips = row![].spacing(6);
             for o in &ops {
                 chips = chips.push(
-                    button(text(format!("OP {}   ✕", o.codigo)).size(12))
+                    button(text(format!("OP {}   ✕", o.codigo)).fonte(Tipo::Botoes, 12))
                         .padding([3, 10])
                         .style(cartao_selecionado)
                         .on_press(Message::GrupoRemover(o.codigo)),
@@ -4090,7 +4342,7 @@ impl App {
                         fmt::qtd(pecas),
                         fmt::num(peso, 1)
                     ))
-                    .size(12)
+                    .fonte(Tipo::Pequeno, 12)
                     .style(text::primary),
                 )
                 .push(chips.wrap().vertical_spacing(6));
@@ -4105,7 +4357,7 @@ impl App {
         let total = n.necessidade.max(1e-12);
         let colunas = vec![
             table::column(cab("OP"), |d: &'a crate::calculo::LinhaDetalhe| {
-                button(text(format!("OP {}", d.op)).size(13)).padding([1, 4]).style(button::text).on_press(Message::VerOp(d.op))
+                button(text(format!("OP {}", d.op)).fonte(Tipo::Botoes, 13)).padding([1, 4]).style(button::text).on_press(Message::VerOp(d.op))
             })
             .width(FillPortion(1)),
             table::column(cab("Tags da OP"), |d: &'a crate::calculo::LinhaDetalhe| cel(d.op_tags.as_str())).width(FillPortion(3)),
@@ -4119,7 +4371,7 @@ impl App {
         ];
         let titulo = row![
             column![
-                text(n.descricao.as_str()).size(16).font(NEGRITO),
+                text(n.descricao.as_str()).fonte_negrito(Tipo::Titulos, 16),
                 text(format!(
                     "Necessidade {} {}  ·  estoque {}{}  ·  saldo {}  ·  {} OPs  ·  {} produtos{}",
                     fmt::qtd(n.necessidade),
@@ -4147,11 +4399,11 @@ impl App {
                         String::new()
                     }
                 ))
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
             ],
             space::horizontal(),
-            button(text("Fechar").size(12)).on_press(Message::FecharMaterial).style(button::secondary),
+            button(text("Fechar").fonte(Tipo::Botoes, 12)).on_press(Message::FecharMaterial).style(button::secondary),
         ]
         .align_y(Center);
         container(
@@ -4185,11 +4437,11 @@ impl App {
             let estilo: EstiloTexto = if h.suspeita { text::danger } else { text::base };
             lista = lista.push(
                 row![
-                    button(text(format!("OP {}", h.op)).size(13)).padding(0).style(button::text).on_press(Message::VerOp(h.op)).width(80),
-                    text(h.tags).size(12).style(text::secondary).width(260),
+                    button(text(format!("OP {}", h.op)).fonte(Tipo::Botoes, 13)).padding(0).style(button::text).on_press(Message::VerOp(h.op)).width(80),
+                    text(h.tags).fonte(Tipo::Pequeno, 12).style(text::secondary).width(260),
                     progress_bar(0.0..=max as f32, h.horas as f32).girth(10),
                     text(format!("{} h{}", fmt::num(h.horas, 1), if h.suspeita { "  (verificar!)" } else { "" }))
-                        .size(12)
+                        .fonte(Tipo::Pequeno, 12)
                         .width(170)
                         .align_x(Right)
                         .style(estilo),
@@ -4254,9 +4506,9 @@ impl App {
             n += 1;
             let principal = o.itens.first().map(|i| i.descricao.as_str()).unwrap_or("(sem produtos)");
             let extra = if o.itens.len() > 1 { format!(" + {} itens", o.itens.len() - 1) } else { String::new() };
-            let mut linha2 = row![text(o.tags.join(" · ")).size(11).style(text::secondary)].spacing(6);
+            let mut linha2 = row![text(o.tags.join(" · ")).fonte(Tipo::Notas, 11).style(text::secondary)].spacing(6);
             if falta {
-                linha2 = linha2.push(space::horizontal()).push(text("falta material").size(11).style(text::danger));
+                linha2 = linha2.push(space::horizontal()).push(text("falta material").fonte(Tipo::Notas, 11).style(text::danger));
             }
             let etiquetas = trello::etiquetas(self.situacoes(o.codigo));
             let linha_etiquetas: Element<'a, Message> = if etiquetas.is_empty() {
@@ -4268,14 +4520,14 @@ impl App {
             lista = lista.push(
                 button(
                     column![
-                        row![text(format!("OP {}", o.codigo)).size(14).font(NEGRITO)]
+                        row![text(format!("OP {}", o.codigo)).fonte_negrito(Tipo::Subtitulos, 14)]
                             .extend(self.situacoes(o.codigo).iter().map(selo_trello))
                             .push(space::horizontal())
-                            .push(text(format!("início {}", fmt::data(&o.dt_inicio))).size(11))
+                            .push(text(format!("início {}", fmt::data(&o.dt_inicio))).fonte(Tipo::Notas, 11))
                             .spacing(6)
                             .align_y(Center),
                         linha_etiquetas,
-                        text(format!("{principal}{extra}")).size(12),
+                        text(format!("{principal}{extra}")).fonte(Tipo::Pequeno, 12),
                         linha2,
                     ]
                     .spacing(2),
@@ -4290,12 +4542,12 @@ impl App {
         let esquerda = column![
             text_input("Buscar OP, produto, tag, máquina ou situação...", &self.busca_op).on_input(Message::BuscaOp),
             toggler(self.so_ops_falta).label("Somente OPs com falta de material").on_toggle(Message::SoOpsComFalta),
-            pick_list(OrdemOp::TODAS, Some(self.ordem_op), Message::OrdemOp).text_size(13).width(Fill),
+            pick_list(OrdemOp::TODAS, Some(self.ordem_op), Message::OrdemOp).text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos)).width(Fill),
             text(match filtro {
                 Some(f) => format!("{n} OPs  ·  filtrando: {}", f.rotulo()),
                 None => format!("{n} OPs"),
             })
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(if filtro.is_some() { text::primary } else { text::secondary }),
             self.view_status_trello(a),
             scrollable(lista.padding([0, 12])).height(Fill),
@@ -4333,8 +4585,8 @@ impl App {
             ),
         };
         row![
-            text(msg).size(11).style(estilo).width(Fill),
-            button(text(if self.buscando_trello { "Buscando..." } else { "Atualizar Trello" }).size(11))
+            text(msg).fonte(Tipo::Notas, 11).style(estilo).width(Fill),
+            button(text(if self.buscando_trello { "Buscando..." } else { "Atualizar Trello" }).fonte(Tipo::Botoes, 11))
                 .padding([2, 8])
                 .style(button::secondary)
                 .on_press_maybe((!self.buscando_trello).then_some(Message::AtualizarTrello)),
@@ -4358,7 +4610,7 @@ impl App {
         for s in &urls {
             let rotulo = if urls.len() > 1 { format!("Abrir no Trello ({})", s.texto()) } else { "Abrir no Trello".into() };
             r = r.push(
-                button(text(rotulo).size(12)).padding([3, 10]).style(button::secondary).on_press(Message::AbrirLink(s.url.clone())),
+                button(text(rotulo).fonte(Tipo::Botoes, 12)).padding([3, 10]).style(button::secondary).on_press(Message::AbrirLink(s.url.clone())),
             );
         }
         r.into()
@@ -4368,12 +4620,12 @@ impl App {
         let no_grupo = self.grupo_ops.contains(&o.codigo);
         let estilo_grupo: EstiloBotao = if no_grupo { button::secondary } else { button::primary };
         let cab_op = column![
-            row![text(format!("OP {}", o.codigo)).size(22).font(NEGRITO)]
+            row![text(format!("OP {}", o.codigo)).fonte_negrito(Tipo::Destaque, 22)]
                 .extend(self.situacoes(o.codigo).iter().map(selo_trello))
                 .push(if self.trello.contains_key(&o.codigo) || self.status_trello.is_none() {
                     text("")
                 } else {
-                    text("sem cartão no Trello").size(12).style(text::secondary)
+                    text("sem cartão no Trello").fonte(Tipo::Pequeno, 12).style(text::secondary)
                 })
                 .push(space::horizontal())
                 .push(
@@ -4383,7 +4635,7 @@ impl App {
                     } else {
                         "Adicionar ao grupo de necessidades".to_string()
                     })
-                    .size(13)
+                    .fonte(Tipo::Comum, 13)
                 )
                     .style(estilo_grupo)
                     .on_press(Message::GrupoAlternar(o.codigo)),
@@ -4391,7 +4643,7 @@ impl App {
                 .spacing(10)
                 .align_y(Center),
             self.view_trello_op(o.codigo),
-            text(o.tags.join("  ·  ")).size(13),
+            text(o.tags.join("  ·  ")).fonte(Tipo::Comum, 13),
             text(format!(
                 "Cadastro {}  ·  início {}  ·  entrega {}  ·  {} itens  ·  {} peças  ·  {} kg  ·  {}",
                 fmt::data(&o.dt_cad),
@@ -4402,14 +4654,14 @@ impl App {
                 fmt::num(o.peso(&a.produtos), 1),
                 fmt::moeda(o.valor_total),
             ))
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .spacing(4);
 
         let mut col = column![cab_op].spacing(12);
         if !o.obs.is_empty() {
-            col = col.push(text(format!("Obs.: {}", o.obs)).size(12));
+            col = col.push(text(format!("Obs.: {}", o.obs)).fonte(Tipo::Pequeno, 12));
         }
         for al in a.res.alertas.iter().filter(|x| x.op == Some(o.codigo)) {
             col = col.push(linha_alerta(al));
@@ -4446,23 +4698,23 @@ impl App {
             };
             tipos = tipos.push(
                 row![
-                    text(format!("Realizado parcial ({})", i + 1)).size(12).width(130),
+                    text(format!("Realizado parcial ({})", i + 1)).fonte(Tipo::Pequeno, 12).width(130),
                     text_input("0", &c.volumes)
                         .on_input(move |s| Message::VolTotal(chave, i, s))
                         .on_submit_maybe(confirmar.clone())
-                        .size(12)
+                        .fonte(Tipo::Campos, 12)
                         .padding([4, 8])
                         .width(80),
-                    text("volumes ×").size(12).style(text::secondary),
+                    text("volumes ×").fonte(Tipo::Pequeno, 12).style(text::secondary),
                     text_input("0", &c.qtd_volume)
                         .on_input(move |s| Message::VolQtd(chave, i, s))
                         .on_submit_maybe(confirmar.clone())
-                        .size(12)
+                        .fonte(Tipo::Campos, 12)
                         .padding([4, 8])
                         .width(90),
-                    text("pç/volume").size(12).style(text::secondary),
-                    text(subtotal).size(12).width(90),
-                    button(text("Remover").size(11))
+                    text("pç/volume").fonte(Tipo::Pequeno, 12).style(text::secondary),
+                    text(subtotal).fonte(Tipo::Pequeno, 12).width(90),
+                    button(text("Remover").fonte(Tipo::Botoes, 11))
                         .padding([2, 8])
                         .style(button::danger)
                         .on_press_maybe(varios.then_some(Message::VolRemover(chave, i))),
@@ -4473,19 +4725,19 @@ impl App {
         }
 
         let resumo = match &lido {
-            Ok(g) if g.is_empty() && salvo.is_some() => text("REALIZADO PARCIAL = 0 (apaga o lançamento)").size(12).style(text::warning),
-            Ok(g) if g.is_empty() => text("REALIZADO PARCIAL = 0").size(12).style(text::secondary),
-            Ok(g) => text(format!("REALIZADO PARCIAL = {} ({})", fmt::qtd(parcial::total(g)), parcial::composicao(g))).size(12).font(NEGRITO),
-            Err(e) => text(e.clone()).size(12).style(text::warning),
+            Ok(g) if g.is_empty() && salvo.is_some() => text("REALIZADO PARCIAL = 0 (apaga o lançamento)").fonte(Tipo::Pequeno, 12).style(text::warning),
+            Ok(g) if g.is_empty() => text("REALIZADO PARCIAL = 0").fonte(Tipo::Pequeno, 12).style(text::secondary),
+            Ok(g) => text(format!("REALIZADO PARCIAL = {} ({})", fmt::qtd(parcial::total(g)), parcial::composicao(g))).fonte_negrito(Tipo::Pequeno, 12),
+            Err(e) => text(e.clone()).fonte(Tipo::Pequeno, 12).style(text::warning),
         };
         let acoes = row![
-            button(text("+ Adicionar tipo de volume").size(11))
+            button(text("+ Adicionar tipo de volume").fonte(Tipo::Botoes, 11))
                 .padding([2, 8])
                 .style(button::secondary)
                 .on_press(Message::VolAdicionar(chave)),
             resumo,
             space::horizontal(),
-            button(text("Confirmar").size(12)).padding([3, 12]).style(button::primary).on_press_maybe(confirmar),
+            button(text("Confirmar").fonte(Tipo::Botoes, 12)).padding([3, 12]).style(button::primary).on_press_maybe(confirmar),
         ]
         .spacing(10)
         .align_y(Center);
@@ -4503,10 +4755,9 @@ impl App {
             if grupos_salvos.is_empty() { String::new() } else { format!(" ({})", parcial::composicao(&grupos_salvos)) };
         let total = row![
             text(format!("Produzido {}{composicao_salva} de {} pç pedidas", fmt::qtd(produzido), fmt::qtd(quant)))
-                .size(12)
-                .font(NEGRITO),
-            text(format!("{}%", fmt::num(pct, 1))).size(12),
-            text(resto).size(12).style(estilo),
+                .fonte_negrito(Tipo::Pequeno, 12),
+            text(format!("{}%", fmt::num(pct, 1))).fonte(Tipo::Pequeno, 12),
+            text(resto).fonte(Tipo::Pequeno, 12).style(estilo),
         ]
         .spacing(10)
         .align_y(Center);
@@ -4526,7 +4777,7 @@ impl App {
                         c.delta(anterior),
                         fmt::qtd(c.realizado)
                     ))
-                    .size(11)
+                    .fonte(Tipo::Notas, 11)
                     .style(text::secondary),
                 );
                 anterior = Some(c);
@@ -4546,7 +4797,7 @@ impl App {
 
         let colunas = vec![
             table::column(cab("Insumo"), |(i, _): Linha<'a>| {
-                button(text(i.descricao.as_str()).size(13))
+                button(text(i.descricao.as_str()).fonte(Tipo::Botoes, 13))
                     .padding([1, 4])
                     .style(button::text)
                     .on_press(Message::VerMaterial(i.cod_insumo))
@@ -4555,7 +4806,7 @@ impl App {
             table::column(cab("Categoria"), |(i, _): Linha<'a>| cel(i.categoria.as_str())).width(FillPortion(2)),
             table::column(cab("Un."), |(_, n): Linha<'a>| cel(n.map(|n| n.unidade.as_str()).unwrap_or(""))).width(FillPortion(1)),
             col_num("Consumo/pç", 2, |(i, _): Linha<'a>| cel(fmt::num(i.qtd_por_un, 6))),
-            col_num("Nesta OP", 2, move |(i, _): Linha<'a>| cel(fmt::qtd(i.qtd_por_un * quant)).font(NEGRITO)),
+            col_num("Nesta OP", 2, move |(i, _): Linha<'a>| cel(fmt::qtd(i.qtd_por_un * quant)).font(fontes::negrito(Tipo::CelulaTabela))),
             col_num("Estoque", 2, |(_, n): Linha<'a>| cel(n.map(|n| fmt::qtd(n.estoque)).unwrap_or_default())),
             col_num("Todas as OPs", 2, |(_, n): Linha<'a>| cel(n.map(|n| fmt::qtd(n.necessidade)).unwrap_or_default())),
             table::column(cab("Situação"), move |(i, n): Linha<'a>| {
@@ -4573,7 +4824,7 @@ impl App {
         ];
 
         let titulo = row![
-            text(item.descricao.as_str()).size(15).font(NEGRITO),
+            text(item.descricao.as_str()).fonte_negrito(Tipo::Titulos, 15),
             space::horizontal(),
             text(format!(
                 "{} pç  ·  peso {} kg/pç  ·  total {} kg  ·  estoque do produto {}",
@@ -4582,7 +4833,7 @@ impl App {
                 fmt::num(item.peso(&a.produtos), 1),
                 fmt::qtd(estoque_prod)
             ))
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .align_y(Center);
@@ -4603,23 +4854,23 @@ impl App {
         let linhas: Vec<&'a Alerta> = a.res.alertas.iter().filter(|x| self.filtro_grav.aceita(x.gravidade)).collect();
         let conta = |g: &str| a.res.alertas.iter().filter(|x| x.gravidade == g).count();
         let filtros = row![
-            pick_list(FiltroGrav::TODAS, Some(self.filtro_grav), Message::FiltroGrav),
-            text(format!("ALTA: {}   ·   MÉDIA: {}   ·   BAIXA: {}", conta("ALTA"), conta("MÉDIA"), conta("BAIXA"))).size(13),
+            pick_list(FiltroGrav::TODAS, Some(self.filtro_grav), Message::FiltroGrav).text_size(fontes::tamanho(Tipo::Campos, 16)).font(fontes::fonte(Tipo::Campos)),
+            text(format!("ALTA: {}   ·   MÉDIA: {}   ·   BAIXA: {}", conta("ALTA"), conta("MÉDIA"), conta("BAIXA"))).fonte(Tipo::Comum, 13),
             space::horizontal(),
-            text("Alertas são inconsistências de cadastro que distorcem o levantamento.").size(12).style(text::secondary),
+            text("Alertas são inconsistências de cadastro que distorcem o levantamento.").fonte(Tipo::Pequeno, 12).style(text::secondary),
         ]
         .spacing(14)
         .align_y(Center);
 
         let colunas = vec![
             table::column(cab("Gravidade"), |x: &'a Alerta| {
-                cel(x.gravidade).font(NEGRITO).style(estilo_gravidade(x.gravidade))
+                cel(x.gravidade).font(fontes::negrito(Tipo::CelulaTabela)).style(estilo_gravidade(x.gravidade))
             })
             .width(FillPortion(1)),
             table::column(cab("Tipo"), |x: &'a Alerta| cel(x.tipo)).width(FillPortion(2)),
             table::column(cab("OP"), |x: &'a Alerta| -> Element<'a, Message> {
                 match x.op {
-                    Some(op) => button(text(format!("OP {op}")).size(13)).padding([1, 4]).style(button::text).on_press(Message::VerOp(op)).into(),
+                    Some(op) => button(text(format!("OP {op}")).fonte(Tipo::Botoes, 13)).padding([1, 4]).style(button::text).on_press(Message::VerOp(op)).into(),
                     None => cel("—").into(),
                 }
             })
@@ -4659,7 +4910,7 @@ impl App {
                 .on_input(Message::BuscaProd)
                 .width(420),
             space::horizontal(),
-            text(format!("{} produtos", pag.total)).size(13),
+            text(format!("{} produtos", pag.total)).fonte(Tipo::Comum, 13),
             botao_filtro(Tabela::Produtos, self.modo_filtro_prod, self.ativos_prod()),
             self.botao_perfis(Tabela::Produtos),
             botao_config_colunas(self.modo_config_prod, Message::ModoConfigProd(!self.modo_config_prod)),
@@ -4721,9 +4972,9 @@ impl App {
             None => {
                 tela = tela.push(container(tabela).height(Fill));
                 let dica = if a.composicoes.is_some() {
-                    text("Clique na descrição de um item para ver a composição cadastrada.").size(12).style(text::secondary)
+                    text("Clique na descrição de um item para ver a composição cadastrada.").fonte(Tipo::Pequeno, 12).style(text::secondary)
                 } else {
-                    text(AVISO_SEM_COMPOSICOES).size(12).style(text::warning)
+                    text(AVISO_SEM_COMPOSICOES).fonte(Tipo::Pequeno, 12).style(text::warning)
                 };
                 tela = tela.push(dica);
             }
@@ -4741,7 +4992,7 @@ fn botao_filtro<'a>(tabela: Tabela, aberto: bool, ativos: usize) -> Element<'a, 
         n => format!("Filtros ({n})"),
     };
     let estilo: EstiloBotao = if aberto || ativos > 0 { button::primary } else { button::secondary };
-    button(text(if aberto { "Fechar filtros".to_string() } else { rotulo }).size(13))
+    button(text(if aberto { "Fechar filtros".to_string() } else { rotulo }).fonte(Tipo::Botoes, 13))
         .style(estilo)
         .on_press(Message::ModoFiltro(tabela, !aberto))
         .into()
@@ -4749,12 +5000,12 @@ fn botao_filtro<'a>(tabela: Tabela, aberto: bool, ativos: usize) -> Element<'a, 
 
 /// Linha do painel de filtro: rótulo em cima, campo embaixo.
 fn campo_filtro<'a>(rotulo: &'a str, campo: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    column![text(rotulo).size(12).style(text::secondary), campo.into()].spacing(4).into()
+    column![text(rotulo).fonte(Tipo::Pequeno, 12).style(text::secondary), campo.into()].spacing(4).into()
 }
 
 fn botao_config_colunas<'a>(ativo: bool, ao_clicar: Message) -> Element<'a, Message> {
     let estilo: EstiloBotao = if ativo { button::primary } else { button::secondary };
-    button(text(if ativo { "Concluir configuração" } else { "Configurar colunas" }).size(13))
+    button(text(if ativo { "Concluir configuração" } else { "Configurar colunas" }).fonte(Tipo::Botoes, 13))
         .style(estilo)
         .on_press(ao_clicar)
         .into()
@@ -4773,12 +5024,12 @@ fn view_config_colunas<'a, C: Coluna>(
     let mut lista = column![].spacing(4);
     for (i, (c, visivel)) in cfg.colunas.iter().enumerate() {
         let (c, visivel) = (*c, *visivel);
-        let mut marcador = checkbox(visivel).label(cfg.rotulo(c)).text_size(13);
+        let mut marcador = checkbox(visivel).label(cfg.rotulo(c)).text_size(fontes::tamanho(Tipo::Comum, 13)).font(fontes::fonte(Tipo::Comum));
         if !c.obrigatoria() {
             marcador = marcador.on_toggle(move |v| acao(AcaoColuna::Visivel(i, v)));
         }
         let seta = |rotulo: &'static str, destino: Option<usize>| {
-            button(text(rotulo).size(13))
+            button(text(rotulo).fonte(Tipo::Botoes, 13))
                 .padding([2, 8])
                 .style(button::secondary)
                 .on_press_maybe(destino.map(|d| acao(AcaoColuna::Mover(i, d))))
@@ -4787,7 +5038,7 @@ fn view_config_colunas<'a, C: Coluna>(
         let aberto = editor.is_some_and(|e| e.i == i);
         let def = cfg.personalizada(c);
         let editar: Element<'a, Message> = match def {
-            Some(p) => button(text("✎").size(13))
+            Some(p) => button(text("✎").fonte(Tipo::Botoes, 13))
                 .padding([2, 8])
                 .style(button::secondary)
                 .on_press(Message::Formula(tabela, AcaoFormula::Abrir(Some(p.id))))
@@ -4795,9 +5046,9 @@ fn view_config_colunas<'a, C: Coluna>(
             None => space().into(),
         };
         let linha = row![
-            text(format!("{}.", i + 1)).size(12).width(24).style(estilo_ordem),
+            text(format!("{}.", i + 1)).fonte(Tipo::Pequeno, 12).width(24).style(estilo_ordem),
             marcador,
-            if c.obrigatoria() { text(" (fixa)").size(11).style(text::secondary) } else { text("") },
+            if c.obrigatoria() { text(" (fixa)").fonte(Tipo::Notas, 11).style(text::secondary) } else { text("") },
             space::horizontal(),
             editar,
             amostra_cor(cfg.cor_de(c), aberto, Message::CorAbrir(tabela, i)),
@@ -4811,7 +5062,7 @@ fn view_config_colunas<'a, C: Coluna>(
         let conteudo: Element<'a, Message> = match def {
             Some(p) => column![
                 linha,
-                text(format!("= {}", formula::texto(&p.formula))).size(11).style(text::secondary),
+                text(format!("= {}", formula::texto(&p.formula))).fonte(Tipo::Notas, 11).style(text::secondary),
             ]
             .spacing(2)
             .into(),
@@ -4835,19 +5086,19 @@ fn view_config_colunas<'a, C: Coluna>(
     };
     container(
         column![
-            text("Configurar colunas").size(15).font(NEGRITO),
+            text("Configurar colunas").fonte_negrito(Tipo::Titulos, 15),
             text(format!(
                 "{n_vis} de {total} visíveis. Marque as que quer ver e use as setas para mudar a ordem \
                  (⤒ topo · ↑ subir · ↓ descer · ⤓ fim). Clique em \"Aa\" para escolher as cores da coluna \
                  e em \"✎\" para alterar uma coluna criada por você. Salvo automaticamente, só para o seu usuário."
             ))
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
             row![
-                button(text("Mostrar todas").size(12)).style(button::secondary).on_press(acao(AcaoColuna::MostrarTodas)),
-                button(text("Restaurar padrão").size(12)).style(button::secondary).on_press(acao(AcaoColuna::Padrao)),
+                button(text("Mostrar todas").fonte(Tipo::Botoes, 12)).style(button::secondary).on_press(acao(AcaoColuna::MostrarTodas)),
+                button(text("Restaurar padrão").fonte(Tipo::Botoes, 12)).style(button::secondary).on_press(acao(AcaoColuna::Padrao)),
                 space::horizontal(),
-                button(text("+ Criar coluna").size(12))
+                button(text("+ Criar coluna").fonte(Tipo::Botoes, 12))
                     .style(button::primary)
                     .on_press_maybe(formula.is_none().then_some(Message::Formula(tabela, AcaoFormula::Abrir(None)))),
             ]
@@ -4867,7 +5118,7 @@ fn view_config_colunas<'a, C: Coluna>(
 /// Editor de coluna personalizada: nome, fórmula montada com botões e formato do resultado.
 fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela, e: &'a EditorFormula<C>) -> Column<'a, Message> {
     let msg = move |a: AcaoFormula| Message::Formula(tabela, a);
-    let botao = |rotulo: String, a: AcaoFormula| button(text(rotulo).size(12)).padding([3, 10]).style(button::secondary).on_press(msg(a));
+    let botao = |rotulo: String, a: AcaoFormula| button(text(rotulo).fonte(Tipo::Botoes, 12)).padding([3, 10]).style(button::secondary).on_press(msg(a));
     let titulo = match e.id {
         None => "Nova coluna".to_string(),
         Some(id) => format!("Alterar a coluna \"{}\"", cfg.personalizadas.iter().find(|p| p.id == id).map_or("", |p| p.nome.as_str())),
@@ -4886,13 +5137,13 @@ fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela,
         .push(botao(")".into(), AcaoFormula::FechaParentese))
         .push(space::horizontal())
         .push(
-            button(text("⌫ Apagar").size(12))
+            button(text("⌫ Apagar").fonte(Tipo::Botoes, 12))
                 .padding([3, 10])
                 .style(button::secondary)
                 .on_press_maybe((!e.termos.is_empty()).then(|| msg(AcaoFormula::Apagar))),
         )
         .push(
-            button(text("Limpar").size(12))
+            button(text("Limpar").fonte(Tipo::Botoes, 12))
                 .padding([3, 10])
                 .style(button::secondary)
                 .on_press_maybe((!e.termos.is_empty()).then(|| msg(AcaoFormula::Limpar))),
@@ -4901,13 +5152,13 @@ fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela,
 
     let mostrada = if e.termos.is_empty() { "(vazia)".to_string() } else { formula::texto(&e.termos) };
     let situacao = match formula::validar(&e.termos) {
-        Ok(()) => text("Fórmula completa.").size(11).style(text::success),
-        Err(falta) => text(falta).size(11).style(text::secondary),
+        Ok(()) => text("Fórmula completa.").fonte(Tipo::Notas, 11).style(text::success),
+        Err(falta) => text(falta).fonte(Tipo::Notas, 11).style(text::secondary),
     };
-    let rotulo = |s: &'static str| text(s).size(12).style(text::secondary);
+    let rotulo = |s: &'static str| text(s).fonte(Tipo::Pequeno, 12).style(text::secondary);
 
     let excluir: Element<'a, Message> = match e.id {
-        Some(_) => button(text(if e.confirmar_exclusao { "Confirmar exclusão" } else { "Excluir coluna" }).size(12))
+        Some(_) => button(text(if e.confirmar_exclusao { "Confirmar exclusão" } else { "Excluir coluna" }).fonte(Tipo::Botoes, 12))
             .padding([4, 12])
             .style(button::danger)
             .on_press(msg(AcaoFormula::Excluir))
@@ -4915,11 +5166,11 @@ fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela,
         None => space().into(),
     };
     let mut col = column![
-        text(titulo).size(14).font(NEGRITO),
+        text(titulo).fonte_negrito(Tipo::Subtitulos, 14),
         rotulo("Nome"),
-        text_input("Ex.: Necessidade", &e.nome).on_input(move |s| msg(AcaoFormula::Nome(s))).size(13).padding([5, 8]),
+        text_input("Ex.: Necessidade", &e.nome).on_input(move |s| msg(AcaoFormula::Nome(s))).fonte(Tipo::Campos, 13).padding([5, 8]),
         rotulo("Fórmula"),
-        container(text(mostrada).size(14).font(NEGRITO)).padding([8, 10]).width(Fill).style(container::rounded_box),
+        container(text(mostrada).fonte_negrito(Tipo::Subtitulos, 14)).padding([8, 10]).width(Fill).style(container::rounded_box),
         situacao,
         rotulo("Colunas (clique para pôr na fórmula)"),
         colunas.wrap().vertical_spacing(4),
@@ -4930,10 +5181,10 @@ fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela,
             text_input("Ex.: 2 ou 1,5", &e.numero)
                 .on_input(move |s| msg(AcaoFormula::Numero(s)))
                 .on_submit(msg(AcaoFormula::InserirNumero))
-                .size(13)
+                .fonte(Tipo::Campos, 13)
                 .padding([5, 8])
                 .width(140),
-            button(text("Pôr na fórmula").size(12))
+            button(text("Pôr na fórmula").fonte(Tipo::Botoes, 12))
                 .padding([4, 10])
                 .style(button::secondary)
                 .on_press_maybe((!e.numero.trim().is_empty()).then(|| msg(AcaoFormula::InserirNumero))),
@@ -4941,21 +5192,21 @@ fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela,
         .spacing(6)
         .align_y(Center),
         rotulo("Formato do resultado"),
-        pick_list(Formato::TODOS, Some(e.formato), move |f| msg(AcaoFormula::Formato(f))).text_size(13).width(200),
+        pick_list(Formato::TODOS, Some(e.formato), move |f| msg(AcaoFormula::Formato(f))).text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos)).width(200),
     ]
     .spacing(6);
     if let Some(erro) = &e.erro {
-        col = col.push(text(erro.as_str()).size(12).style(text::danger));
+        col = col.push(text(erro.as_str()).fonte(Tipo::Pequeno, 12).style(text::danger));
     }
     if e.confirmar_exclusao {
-        col = col.push(text("A coluna sai da tabela. Clique de novo para confirmar.").size(12).style(text::warning));
+        col = col.push(text("A coluna sai da tabela. Clique de novo para confirmar.").fonte(Tipo::Pequeno, 12).style(text::warning));
     }
     col.push(
         row![
             excluir,
             space::horizontal(),
-            button(text("Cancelar").size(12)).padding([4, 12]).style(button::secondary).on_press(msg(AcaoFormula::Cancelar)),
-            button(text(if e.id.is_some() { "Salvar alterações" } else { "Criar coluna" }).size(12))
+            button(text("Cancelar").fonte(Tipo::Botoes, 12)).padding([4, 12]).style(button::secondary).on_press(msg(AcaoFormula::Cancelar)),
+            button(text(if e.id.is_some() { "Salvar alterações" } else { "Criar coluna" }).fonte(Tipo::Botoes, 12))
                 .padding([4, 14])
                 .style(button::primary)
                 .on_press(msg(AcaoFormula::Salvar)),
@@ -4967,7 +5218,7 @@ fn view_editor_formula<'a, C: Coluna>(cfg: &'a ConfigColunas<C>, tabela: Tabela,
 
 /// Botão "Aa" com as cores da coluna (fundo e texto), que abre o seletor.
 fn amostra_cor<'a>(cor: CorColuna, aberto: bool, ao_clicar: Message) -> Element<'a, Message> {
-    button(text("Aa").size(12).font(NEGRITO))
+    button(text("Aa").fonte_negrito(Tipo::Botoes, 12))
         .padding([2, 8])
         .style(move |theme: &Theme, status| {
             let p = theme.extended_palette();
@@ -4990,29 +5241,29 @@ fn amostra_cor<'a>(cor: CorColuna, aberto: bool, ao_clicar: Message) -> Element<
 /// Seletor de cores aberto embaixo da coluna: fundo ou texto, anel, código e botões.
 fn view_editor_cor<'a>(e: &'a EditorCor, cor: CorColuna) -> Element<'a, Message> {
     let alvo = |rotulo: &'static str, a: Alvo| {
-        button(text(rotulo).size(12))
+        button(text(rotulo).fonte(Tipo::Botoes, 12))
             .padding([3, 10])
             .style(if e.alvo == a { button::primary } else { button::secondary })
             .on_press(Message::CorAlvo(a))
     };
     let usa_padrao = cor.de(e.alvo).is_none();
-    let exemplo = container(text("Exemplo 1.234").size(13))
+    let exemplo = container(text("Exemplo 1.234").fonte(Tipo::Comum, 13))
         .padding([4, 8])
         .width(Fill)
         .style(move |theme: &Theme| estilo_celula(theme, cor));
     let anel = canvas(Seletor { hsv: e.hsv, ao_mudar: Message::CorMudou }).width(170).height(170);
     let lado = column![
         exemplo,
-        text("Código da cor").size(11).style(text::secondary),
-        text_input("#RRGGBB", &e.hex).on_input(Message::CorHex).on_submit(Message::CorOk).size(12).padding([4, 8]),
+        text("Código da cor").fonte(Tipo::Notas, 11).style(text::secondary),
+        text_input("#RRGGBB", &e.hex).on_input(Message::CorHex).on_submit(Message::CorOk).fonte(Tipo::Campos, 12).padding([4, 8]),
         if usa_padrao {
-            text("Usando a cor padrão").size(11).style(text::secondary)
+            text("Usando a cor padrão").fonte(Tipo::Notas, 11).style(text::secondary)
         } else if Rgb::do_hex(&e.hex).is_none() {
-            text("Código inválido").size(11).style(text::warning)
+            text("Código inválido").fonte(Tipo::Notas, 11).style(text::warning)
         } else {
             text("")
         },
-        button(text("Voltar ao padrão").size(12))
+        button(text("Voltar ao padrão").fonte(Tipo::Botoes, 12))
             .padding([3, 10])
             .style(button::secondary)
             .on_press_maybe((!usa_padrao).then_some(Message::CorPadrao)),
@@ -5025,8 +5276,8 @@ fn view_editor_cor<'a>(e: &'a EditorCor, cor: CorColuna) -> Element<'a, Message>
             row![anel, lado].spacing(10),
             row![
                 space::horizontal(),
-                button(text("Cancelar").size(12)).padding([3, 12]).style(button::secondary).on_press(Message::CorCancelar),
-                button(text("OK").size(12)).padding([3, 16]).style(button::primary).on_press(Message::CorOk),
+                button(text("Cancelar").fonte(Tipo::Botoes, 12)).padding([3, 12]).style(button::secondary).on_press(Message::CorCancelar),
+                button(text("OK").fonte(Tipo::Botoes, 12)).padding([3, 16]).style(button::primary).on_press(Message::CorOk),
             ]
             .spacing(8),
         ]
@@ -5094,14 +5345,14 @@ fn botao_da_coluna(cor: CorColuna, selecionado: bool) -> impl Fn(&Theme, button:
 /// Barra de navegação entre páginas, repetida no começo e no fim da lista.
 fn view_paginacao<'a>(p: Paginacao) -> Element<'a, Message> {
     let botao = |rotulo: &'static str, destino: Option<usize>| {
-        button(text(rotulo).size(13)).padding([3, 10]).style(button::secondary).on_press_maybe(destino.map(Message::PaginaProd))
+        button(text(rotulo).fonte(Tipo::Botoes, 13)).padding([3, 10]).style(button::secondary).on_press_maybe(destino.map(Message::PaginaProd))
     };
     let tem_anterior = p.pagina > 0;
     let tem_proxima = p.pagina < p.ultima;
     row![
         botao("« Início", tem_anterior.then_some(0)),
         botao("‹ Anterior", tem_anterior.then(|| p.pagina - 1)),
-        text(format!("Página {} de {}  ·  itens {}–{} de {}", p.pagina + 1, p.ultima + 1, p.inicio + 1, p.fim, p.total)).size(13),
+        text(format!("Página {} de {}  ·  itens {}–{} de {}", p.pagina + 1, p.ultima + 1, p.inicio + 1, p.fim, p.total)).fonte(Tipo::Comum, 13),
         botao("Próxima ›", tem_proxima.then(|| p.pagina + 1)),
         botao("Fim »", tem_proxima.then_some(p.ultima)),
     ]
@@ -5221,7 +5472,7 @@ fn coluna_produto<'a>(
         ColunaProd::Codigo => col_num_cor(cor, titulo, 1, |p: P<'a>| cel(p.codigo.to_string())),
         ColunaProd::CodigoProprio => col_cor(cor, titulo, 2, |p: P<'a>| cel(p.codigo_proprio.as_str())),
         ColunaProd::Descricao => col_cor(cor, titulo, 6, move |p: P<'a>| {
-            button(text(p.descricao.as_str()).size(13))
+            button(text(p.descricao.as_str()).fonte(Tipo::Botoes, 13))
                 .padding([1, 4])
                 .style(botao_da_coluna(cor, sel == Some(p.codigo)))
                 .on_press(Message::SelProduto(p.codigo))
@@ -5283,7 +5534,7 @@ fn coluna_produto<'a>(
 /// Nome do item na árvore, recuado conforme o nível. Compostos em negrito.
 fn celula_item<'a>(n: No<'a>) -> Element<'a, Message> {
     let nome = cel(n.descricao);
-    let nome = if n.tipo == TipoNo::Composto { nome.font(NEGRITO) } else { nome };
+    let nome = if n.tipo == TipoNo::Composto { nome.font(fontes::negrito(Tipo::CelulaTabela)) } else { nome };
     container(nome).padding(iced::Padding { left: 18.0 * n.nivel as f32, ..iced::Padding::ZERO }).into()
 }
 
@@ -5292,7 +5543,7 @@ fn celula_custo<'a>(n: No<'a>, valor: f64) -> iced::widget::Text<'a> {
     match n.tipo {
         TipoNo::Ciclo => cel("—").style(text::danger),
         TipoNo::Composto if n.incompleto => cel(format!("{} *", fmt::custo(valor))).style(text::warning),
-        TipoNo::Composto => cel(fmt::custo(valor)).font(NEGRITO),
+        TipoNo::Composto => cel(fmt::custo(valor)).font(fontes::negrito(Tipo::CelulaTabela)),
         _ if n.incompleto => cel("sem custo").style(text::danger),
         _ => cel(fmt::custo(valor)),
     }
@@ -5304,7 +5555,7 @@ fn aviso_ciclos<'a>(e: &Estrutura<'a>) -> Option<Element<'a, Message>> {
             "Cadastro circular: {} aparece dentro da própria composição. Esse ramo não foi aberto de novo e não entra no custo. Corrija no eGestor.",
             e.ciclos.join(", ")
         ))
-        .size(12)
+        .fonte(Tipo::Pequeno, 12)
         .style(text::danger)
         .into()
     })
@@ -5326,7 +5577,7 @@ fn view_bom<'a>(e: Estrutura<'a>) -> Element<'a, Message> {
             e.nos.len() - 1,
             qtd_raiz(&e)
         ))
-        .size(12)
+        .fonte(Tipo::Pequeno, 12)
         .style(text::secondary),
     ]
     .spacing(6);
@@ -5362,7 +5613,7 @@ fn view_soma_materiais<'a>(e: Estrutura<'a>) -> Element<'a, Message> {
             fmt::custo(e.custo_materiais),
             qtd_raiz(&e)
         ))
-        .size(12)
+        .fonte(Tipo::Pequeno, 12)
         .style(text::secondary),
     ]
     .spacing(6);
@@ -5379,7 +5630,7 @@ fn view_soma_materiais<'a>(e: Estrutura<'a>) -> Element<'a, Message> {
         table::column(cab("Categoria"), |m: M<'a>| cel(m.categoria)).width(FillPortion(2)),
         table::column(cab("Un."), |m: M<'a>| cel(m.unidade)).width(FillPortion(1)),
         col_num("Nº de usos", 1, |m: M<'a>| cel(m.usos.to_string())),
-        col_num("Qtd. total", 2, |m: M<'a>| cel(fmt::num(m.qtd_total, 6)).font(NEGRITO)),
+        col_num("Qtd. total", 2, |m: M<'a>| cel(fmt::num(m.qtd_total, 6)).font(fontes::negrito(Tipo::CelulaTabela))),
         col_num("Custo un.", 2, move |m: M<'a>| celula_valor(m, m.custo_unit)),
         col_num("Custo total", 2, move |m: M<'a>| celula_valor(m, m.custo_total)),
         col_num("% do custo", 1, move |m: M<'a>| cel(format!("{}%", fmt::num(100.0 * m.custo_total / base, 1)))),
@@ -5414,9 +5665,8 @@ fn view_custeio<'a>(e: Estrutura<'a>) -> Element<'a, Message> {
             fmt::custo(e.custo_materiais),
             fmt::custo(e.custo_mao_de_obra)
         ))
-        .size(14)
-        .font(NEGRITO),
-        text(comparacao).size(12).style(text::secondary),
+        .fonte_negrito(Tipo::Subtitulos, 14),
+        text(comparacao).fonte(Tipo::Pequeno, 12).style(text::secondary),
     ]
     .spacing(4);
     col = col.extend(aviso);
@@ -5435,7 +5685,7 @@ fn view_custeio<'a>(e: Estrutura<'a>) -> Element<'a, Message> {
         };
         col = col.push(
             text(format!("* Incompleto: o custo real pode ser maior, pois {n} insumo(s) estão sem custo no cadastro: {nomes}.{clientes}"))
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::warning),
         );
     }
@@ -5478,7 +5728,7 @@ fn view_composicao<'a>(
         let ativo = visao == alvo;
         let estilo: EstiloBotao = if ativo { button::primary } else { button::secondary };
         let destino = if ativo { VisaoComposicao::Direta } else { alvo };
-        button(text(rotulo).size(12))
+        button(text(rotulo).fonte(Tipo::Botoes, 12))
             .style(estilo)
             .on_press_maybe(itens.is_some().then_some(Message::VisaoComposicao(destino)))
     };
@@ -5495,8 +5745,8 @@ fn view_composicao<'a>(
     }
     let mut titulo = row![
         column![
-            text(p.descricao.as_str()).size(16).font(NEGRITO),
-            text(resumo).size(12).style(text::secondary),
+            text(p.descricao.as_str()).fonte_negrito(Tipo::Titulos, 16),
+            text(resumo).fonte(Tipo::Pequeno, 12).style(text::secondary),
         ],
         space::horizontal(),
     ]
@@ -5504,10 +5754,10 @@ fn view_composicao<'a>(
     .align_y(Center);
     if itens.is_some() {
         if qtd.is_none() {
-            titulo = titulo.push(text("Quantidade inválida: calculando para 1").size(12).style(text::danger));
+            titulo = titulo.push(text("Quantidade inválida: calculando para 1").fonte(Tipo::Pequeno, 12).style(text::danger));
         }
-        titulo = titulo.push(text("Qtd. de peças").size(12)).push(
-            text_input(QTD_PECAS_PADRAO, qtd_pecas).on_input(Message::QtdPecas).size(12).padding([4, 8]).width(90),
+        titulo = titulo.push(text("Qtd. de peças").fonte(Tipo::Pequeno, 12)).push(
+            text_input(QTD_PECAS_PADRAO, qtd_pecas).on_input(Message::QtdPecas).fonte(Tipo::Campos, 12).padding([4, 8]).width(90),
         );
     }
     titulo = titulo
@@ -5528,7 +5778,7 @@ fn view_composicao<'a>(
     vendas.sort_by_key(|(_, v)| v.pv);
     let na_visao_vendas = visao == VisaoComposicao::Vendas;
     titulo = titulo.push(
-        button(text(format!("Vendas ({})", vendas.len())).size(12))
+        button(text(format!("Vendas ({})", vendas.len())).fonte(Tipo::Botoes, 12))
             .style(if na_visao_vendas { button::primary } else { button::secondary })
             .on_press_maybe(a.vendas.is_some().then_some(Message::VisaoComposicao(if na_visao_vendas {
                 VisaoComposicao::Direta
@@ -5538,12 +5788,12 @@ fn view_composicao<'a>(
     );
     if necessarios.contains(&p.codigo) {
         titulo = titulo.push(
-            button(text("Ver necessidade deste item").size(12))
+            button(text("Ver necessidade deste item").fonte(Tipo::Botoes, 12))
                 .on_press(Message::VerMaterial(p.codigo))
                 .style(button::secondary),
         );
     }
-    let titulo = titulo.push(button(text("Fechar").size(12)).on_press(Message::FecharProduto).style(button::secondary));
+    let titulo = titulo.push(button(text("Fechar").fonte(Tipo::Botoes, 12)).on_press(Message::FecharProduto).style(button::secondary));
 
     let corpo: Element<'a, Message> = match (visao, estrutura, itens) {
         (VisaoComposicao::Vendas, _, _) => view_vendas(p, vendas, juntado),
@@ -5554,7 +5804,7 @@ fn view_composicao<'a>(
             type I<'x> = &'x ItemComposicao;
             let colunas = vec![
                 table::column(cab("Insumo"), move |i: I<'a>| {
-                    button(text(i.descricao.as_str()).size(13))
+                    button(text(i.descricao.as_str()).fonte(Tipo::Botoes, 13))
                         .padding([1, 4])
                         .style(button::text)
                         .on_press_maybe(necessarios.contains(&i.cod_insumo).then_some(Message::VerMaterial(i.cod_insumo)))
@@ -5569,12 +5819,12 @@ fn view_composicao<'a>(
                 col_num("Consumo/pç", 2, |i: I<'a>| cel(fmt::num(i.quant, 6))),
                 col_num("Perda", 1, |i: I<'a>| cel(format!("{}%", fmt::num(i.perc_perda, 2)))),
                 col_num("Consumo c/ perda", 2, |i: I<'a>| cel(fmt::num(i.qtd_com_perda(), 6))),
-                col_num("Qtd. total", 2, move |i: I<'a>| cel(fmt::num(i.qtd_para(qtd_calculo), 6)).font(NEGRITO)),
+                col_num("Qtd. total", 2, move |i: I<'a>| cel(fmt::num(i.qtd_para(qtd_calculo), 6)).font(fontes::negrito(Tipo::CelulaTabela))),
             ];
             rolagem(table::table(colunas, itens).padding_x(8).padding_y(3).width(Fill)).into()
         }
-        _ if a.composicoes.is_none() => text(AVISO_SEM_COMPOSICOES).size(13).style(text::warning).into(),
-        _ => text("Este item não possui composição cadastrada.").size(13).style(text::secondary).into(),
+        _ if a.composicoes.is_none() => text(AVISO_SEM_COMPOSICOES).fonte(Tipo::Comum, 13).style(text::warning).into(),
+        _ => text("Este item não possui composição cadastrada.").fonte(Tipo::Comum, 13).style(text::secondary).into(),
     };
 
     container(column![titulo, corpo].spacing(8)).padding(12).style(container::bordered_box).height(Fill).into()
@@ -5584,12 +5834,12 @@ fn view_composicao<'a>(
 /// cada linha; `juntado` = linhas de mais de um código (locais juntados), e aí mostra qual é.
 fn view_vendas<'a>(p: &'a Produto, vendas: Vec<(&'a str, &'a ItemVenda)>, juntado: bool) -> Element<'a, Message> {
     if vendas.is_empty() {
-        return text("Nenhum pedido de venda em orçamento com este item.").size(13).style(text::secondary).into();
+        return text("Nenhum pedido de venda em orçamento com este item.").fonte(Tipo::Comum, 13).style(text::secondary).into();
     }
     type V<'x> = (&'x str, &'x ItemVenda);
     let total: f64 = vendas.iter().map(|(_, v)| v.quant).sum();
     let n = vendas.len();
-    let mut colunas = vec![table::column(cab("PV"), |(_, v): V<'a>| cel(format!("PV {}", v.pv)).font(NEGRITO)).width(FillPortion(1))];
+    let mut colunas = vec![table::column(cab("PV"), |(_, v): V<'a>| cel(format!("PV {}", v.pv)).font(fontes::negrito(Tipo::CelulaTabela))).width(FillPortion(1))];
     if juntado {
         colunas.push(table::column(cab("Cód. próprio"), |(cod, _): V<'a>| cel(cod)).width(FillPortion(1)));
     }
@@ -5598,12 +5848,12 @@ fn view_vendas<'a>(p: &'a Produto, vendas: Vec<(&'a str, &'a ItemVenda)>, juntad
         table::column(cab("Vendedor"), |(_, v): V<'a>| cel(v.vendedor.as_str())).width(FillPortion(2)),
         table::column(cab("Data"), |(_, v): V<'a>| cel(fmt::data(&v.dt_venda))).width(FillPortion(1)),
         table::column(cab("Entrega"), |(_, v): V<'a>| cel(fmt::data(&v.dt_entrega))).width(FillPortion(1)),
-        col_num("Quantidade", 2, |(_, v): V<'a>| cel(fmt::qtd(v.quant)).font(NEGRITO)),
+        col_num("Quantidade", 2, |(_, v): V<'a>| cel(fmt::qtd(v.quant)).font(fontes::negrito(Tipo::CelulaTabela))),
     ]);
     let rodape = row![
-        text(format!("{n} pedidos de venda em orçamento")).size(12).style(text::secondary),
+        text(format!("{n} pedidos de venda em orçamento")).fonte(Tipo::Pequeno, 12).style(text::secondary),
         space::horizontal(),
-        text(format!("Total: {} {}", fmt::qtd(total), p.unidade)).size(13).font(NEGRITO),
+        text(format!("Total: {} {}", fmt::qtd(total), p.unidade)).fonte_negrito(Tipo::Comum, 13),
     ]
     .padding([0, 8]);
     column![rolagem(table::table(colunas, vendas).padding_x(8).padding_y(3).width(Fill)).height(Fill), rodape]
@@ -5630,7 +5880,7 @@ fn celula_estoque_locais<'a>(locais: Option<&'a Locais>, codigo: i64, producao: 
         let nome = if l.codigo_proprio.is_empty() { l.nome.clone() } else { format!("{} ({})", l.nome, l.codigo_proprio) };
         col = col.push(linha(&nome, l.estoque));
     }
-    col.push(row![cel("Total:").font(NEGRITO), valor(total).font(NEGRITO)].spacing(4)).into()
+    col.push(row![cel("Total:").font(fontes::negrito(Tipo::CelulaTabela)), valor(total).font(fontes::negrito(Tipo::CelulaTabela))].spacing(4)).into()
 }
 
 /// Monta uma coluna da tabela de Necessidades.
@@ -5649,7 +5899,7 @@ fn coluna_necessidade<'a>(
             col_num_cor(cor, cabecalho, 2, move |n: N<'a>| celula_formula(def, |x| valor_necessidade(x, n)))
         }
         ColunaNec::Material => col_cor(cor, cabecalho, 6, move |n: N<'a>| {
-            button(text(n.descricao.as_str()).size(13))
+            button(text(n.descricao.as_str()).fonte(Tipo::Botoes, 13))
                 .padding([1, 4])
                 .style(botao_da_coluna(cor, sel == Some(n.cod_insumo)))
                 .on_press(Message::SelMaterial(n.cod_insumo))
@@ -5685,7 +5935,7 @@ fn coluna_necessidade<'a>(
         }
         ColunaNec::Falta => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
             let e: EstiloTexto = if n.falta() > 0.0 { text::danger } else { text::secondary };
-            cel(if n.falta() > 0.0 { fmt::qtd(n.falta()) } else { "—".into() }).style(e).font(NEGRITO)
+            cel(if n.falta() > 0.0 { fmt::qtd(n.falta()) } else { "—".into() }).style(e).font(fontes::negrito(Tipo::CelulaTabela))
         }),
         ColunaNec::ComprarComMinimo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::qtd(n.comprar_com_minimo()))),
         ColunaNec::CustoUnit => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::moeda(n.custo_unit))),
@@ -5705,7 +5955,7 @@ fn coluna_necessidade<'a>(
             } else {
                 let mut r = row![].spacing(4);
                 for t in &n.tags {
-                    r = r.push(container(text(t.as_str()).size(11)).padding([1, 6]).style(container::rounded_box));
+                    r = r.push(container(text(t.as_str()).fonte(Tipo::Notas, 11)).padding([1, 6]).style(container::rounded_box));
                 }
                 r.wrap().vertical_spacing(4).into()
             }
@@ -5764,7 +6014,7 @@ fn cab_ordenavel<'a>(
         Some(d) => format!("{rotulo} {}", d.seta()),
         None => rotulo.to_string(),
     };
-    button(text(texto).size(12).font(NEGRITO))
+    button(text(texto).fonte_negrito(Tipo::Botoes, 12))
         .padding(0)
         .style(move |theme: &Theme, status| {
             let p = theme.extended_palette();
@@ -5809,11 +6059,11 @@ fn celula_formula<'a, C: Coluna>(def: Option<&ColunaPersonalizada<C>>, valor: im
 }
 
 fn cab<'a>(s: &'a str) -> iced::widget::Text<'a> {
-    text(s).size(12).font(NEGRITO)
+    text(s).fonte_negrito(Tipo::CabecalhoTabela, 12)
 }
 
 fn cel<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
-    text(s).size(13)
+    text(s).fonte(Tipo::CelulaTabela, 13)
 }
 
 /// Coluna numérica (alinhada à direita).
@@ -5836,9 +6086,9 @@ fn col_num_com<'a, 'b, T: 'a, E: Into<Element<'a, Message>>>(
 fn card<'a>(rotulo: &'a str, valor: String, detalhe: String, estilo: EstiloTexto) -> Element<'a, Message> {
     container(
         column![
-            text(rotulo).size(13).style(text::secondary),
-            text(valor).size(28).font(NEGRITO).style(estilo),
-            text(detalhe).size(11).style(text::secondary),
+            text(rotulo).fonte(Tipo::Comum, 13).style(text::secondary),
+            text(valor).fonte_negrito(Tipo::Destaque, 28).style(estilo),
+            text(detalhe).fonte(Tipo::Notas, 11).style(text::secondary),
         ]
         .spacing(4),
     )
@@ -5849,7 +6099,7 @@ fn card<'a>(rotulo: &'a str, valor: String, detalhe: String, estilo: EstiloTexto
 }
 
 fn painel<'a>(titulo: &'a str, conteudo: Element<'a, Message>) -> Element<'a, Message> {
-    container(column![text(titulo).size(15).font(NEGRITO), conteudo].spacing(10))
+    container(column![text(titulo).fonte_negrito(Tipo::Titulos, 15), conteudo].spacing(10))
         .padding(14)
         .width(Fill)
         .height(Fill)
@@ -5936,7 +6186,7 @@ fn selo_trello<'a>(s: &Situacao) -> Element<'a, Message> {
         Etapa::EmMaquina => (iced::Color::from_rgb8(0xEF, 0x6C, 0x00), iced::Color::WHITE),
         Etapa::AguardandoBaixa => (iced::Color::from_rgb8(0xF9, 0xC8, 0x0E), iced::Color::BLACK),
     };
-    container(text(s.texto()).size(11).font(NEGRITO))
+    container(text(s.texto()).fonte_negrito(Tipo::Notas, 11))
         .padding([1, 6])
         .style(move |_: &Theme| container::Style {
             background: Some(fundo.into()),
@@ -5955,7 +6205,7 @@ fn selo_etiqueta<'a>(e: &trello::Etiqueta, tamanho: u32) -> Element<'a, Message>
     let conteudo: Element<'a, Message> = if e.nome.is_empty() {
         space::horizontal().width(tamanho as f32 * 2.5).height(tamanho as f32 + 2.0).into()
     } else {
-        text(e.nome.clone()).size(tamanho).font(NEGRITO).into()
+        text(e.nome.clone()).size(tamanho).font(fontes::negrito(Tipo::Pequeno)).into()
     };
     container(conteudo)
         .padding([1, 6])
@@ -5979,18 +6229,18 @@ fn estilo_gravidade(g: &str) -> EstiloTexto {
 fn linha_alerta<'a>(al: &'a Alerta) -> Element<'a, Message> {
     let mut c: Column<'a, Message> = column![
         row![
-            text(al.gravidade).size(12).font(NEGRITO).style(estilo_gravidade(al.gravidade)),
-            text(al.tipo).size(12).font(NEGRITO),
+            text(al.gravidade).fonte_negrito(Tipo::Pequeno, 12).style(estilo_gravidade(al.gravidade)),
+            text(al.tipo).fonte_negrito(Tipo::Pequeno, 12),
         ]
         .spacing(8),
     ]
     .spacing(2);
     let mut r = row![].spacing(8).align_y(Center);
     if let Some(op) = al.op {
-        r = r.push(button(text(format!("OP {op}")).size(12)).padding([0, 4]).style(button::text).on_press(Message::VerOp(op)));
+        r = r.push(button(text(format!("OP {op}")).fonte(Tipo::Botoes, 12)).padding([0, 4]).style(button::text).on_press(Message::VerOp(op)));
     }
-    r = r.push(text(al.descricao.as_str()).size(12));
-    c = c.push(r).push(text(al.mensagem.as_str()).size(12).style(text::secondary));
+    r = r.push(text(al.descricao.as_str()).fonte(Tipo::Pequeno, 12));
+    c = c.push(r).push(text(al.mensagem.as_str()).fonte(Tipo::Pequeno, 12).style(text::secondary));
     c.into()
 }
 

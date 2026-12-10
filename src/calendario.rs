@@ -11,7 +11,10 @@ use iced::{
     widget::{Column, button, column, container, row, space, text},
 };
 
-use crate::consumo::Periodo;
+use crate::{
+    consumo::Periodo,
+    fontes::{ComFonte, Tipo},
+};
 
 const MESES: [&str; 12] =
     ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
@@ -62,17 +65,17 @@ pub fn view<'a, M: Clone + 'a>(
     let anterior = mes.checked_sub_months(Months::new(1)).unwrap_or(mes);
     let seguinte = mes.checked_add_months(Months::new(1)).unwrap_or(mes);
     let seta = |rotulo: &'a str, alvo: NaiveDate| {
-        button(text(rotulo).size(13)).padding([2, 10]).style(button::text).on_press(ao_mudar_mes(alvo))
+        button(text(rotulo).fonte(Tipo::Botoes, 13)).padding([2, 10]).style(button::text).on_press(ao_mudar_mes(alvo))
     };
     let cabecalho = row![
         seta("‹", anterior),
-        container(text(titulo(mes)).size(13)).center_x(Fill),
+        container(text(titulo(mes)).fonte(Tipo::Comum, 13)).center_x(Fill),
         seta("›", seguinte),
     ]
     .align_y(Center);
 
     let nomes = row(DIAS_DA_SEMANA.iter().map(|d| {
-        container(text(*d).size(11).style(text::secondary)).center_x(LADO).into()
+        container(text(*d).fonte(Tipo::Notas, 11).style(text::secondary)).center_x(LADO).into()
     }));
 
     let mut grade = Column::new().spacing(2);
@@ -80,7 +83,7 @@ pub fn view<'a, M: Clone + 'a>(
         grade = grade.push(row(semana.iter().map(|dia| -> Element<'a, M> {
             let Some(d) = *dia else { return space().width(LADO).height(LADO).into() };
             let (no_periodo, e_escolhida, e_hoje) = (periodo.contem(d), d == escolhida, d == hoje);
-            let rotulo = text(d.day().to_string()).size(12).width(Fill).center();
+            let rotulo = text(d.day().to_string()).fonte(Tipo::Pequeno, 12).width(Fill).center();
             button(rotulo)
                 .width(LADO)
                 .height(LADO)

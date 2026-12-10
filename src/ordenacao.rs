@@ -4,7 +4,9 @@
 
 use std::cmp::Ordering;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direcao {
     Crescente,
     Decrescente,
@@ -21,7 +23,7 @@ impl Direcao {
 }
 
 /// Coluna pela qual a tabela está ordenada.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrdemColuna<C> {
     pub coluna: C,
     pub direcao: Direcao,

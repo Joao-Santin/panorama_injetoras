@@ -23,7 +23,8 @@ use crate::{
     api::Servidor,
     filtro::Busca,
     historico,
-    qualidade::{NEGRITO, NIVEIS, em_segundo_plano},
+    fontes::{ComFonte, Tipo},
+    qualidade::{NIVEIS, em_segundo_plano},
     versoes::{self, Versao, Visor},
 };
 
@@ -262,6 +263,15 @@ impl Checklists {
         &self.lista
     }
 
+    /// Texto da busca (guardado na sessão deste computador).
+    pub fn busca(&self) -> &str {
+        &self.busca
+    }
+
+    pub fn definir_busca(&mut self, busca: String) {
+        self.busca = busca;
+    }
+
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Lista(Ok(lista)) => {
@@ -411,11 +421,11 @@ impl Checklists {
     fn view_lista(&self) -> Element<'_, Msg> {
         let mut col = column![
             row![
-                text("CheckLists Inspeção Qualidade").size(15).font(NEGRITO),
-                text_input("Buscar checklist ou item...", &self.busca).on_input(Msg::Busca).size(13).width(320),
+                text("CheckLists Inspeção Qualidade").fonte_negrito(Tipo::Titulos, 15),
+                text_input("Buscar checklist ou item...", &self.busca).on_input(Msg::Busca).fonte(Tipo::Campos, 13).width(320),
                 space::horizontal(),
-                button(text("Atualizar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Atualizar),
-                button(text("Criar CheckList").size(13)).padding([4, 12]).style(button::primary).on_press(Msg::Novo),
+                button(text("Atualizar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Msg::Atualizar),
+                button(text("Criar CheckList").fonte(Tipo::Botoes, 13)).padding([4, 12]).style(button::primary).on_press(Msg::Novo),
             ]
             .spacing(10)
             .align_y(Center),
@@ -424,23 +434,23 @@ impl Checklists {
                  Cada item tem uma descrição e as opções de resposta. Marque os níveis de criticidade \
                  em que a checklist deve ser chamada."
             )
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .spacing(8);
         if let Some(e) = &self.erro {
-            col = col.push(text(e.as_str()).size(13).style(text::danger));
+            col = col.push(text(e.as_str()).fonte(Tipo::Comum, 13).style(text::danger));
         }
         if !self.carregado {
-            return col.push(text("Carregando...").size(13).style(text::secondary)).into();
+            return col.push(text("Carregando...").fonte(Tipo::Comum, 13).style(text::secondary)).into();
         }
         if self.lista.is_empty() {
             return col
                 .push(
                     container(
                         column![
-                            text("Nenhuma checklist criada ainda.").size(14),
-                            button(text("Criar CheckList").size(13)).style(button::primary).on_press(Msg::Novo),
+                            text("Nenhuma checklist criada ainda.").fonte(Tipo::Subtitulos, 14),
+                            button(text("Criar CheckList").fonte(Tipo::Botoes, 13)).style(button::primary).on_press(Msg::Novo),
                         ]
                         .spacing(10)
                         .align_x(Center),
@@ -463,7 +473,7 @@ impl Checklists {
             cartoes = cartoes.push(self.view_cartao(c));
         }
         if !algum {
-            cartoes = cartoes.push(text("Nenhuma checklist encontrada.").size(13).style(text::secondary));
+            cartoes = cartoes.push(text("Nenhuma checklist encontrada.").fonte(Tipo::Comum, 13).style(text::secondary));
         }
         col.push(scrollable(cartoes.padding(iced::Padding::ZERO.right(16))).height(Fill)).into()
     }
@@ -473,26 +483,26 @@ impl Checklists {
         let livre = !self.gravando;
         let acoes = if self.excluir == Some(id) {
             row![
-                text("Excluir esta checklist?").size(12),
-                button(text("Confirmar exclusão").size(12))
+                text("Excluir esta checklist?").fonte(Tipo::Pequeno, 12),
+                button(text("Confirmar exclusão").fonte(Tipo::Botoes, 12))
                     .padding([4, 10])
                     .style(button::danger)
                     .on_press_maybe(livre.then_some(Msg::ConfirmarExcluir(id))),
-                button(text("Cancelar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(None)),
+                button(text("Cancelar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(None)),
             ]
         } else {
             row![
-                button(text("Editar").size(12)).padding([4, 10]).style(button::secondary).on_press(Msg::Editar(id)),
-                button(text("Duplicar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Duplicar(id)),
-                button(text("Versões").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Versoes(id)),
-                button(text("Excluir").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(Some(id))),
+                button(text("Editar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press(Msg::Editar(id)),
+                button(text("Duplicar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Duplicar(id)),
+                button(text("Versões").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Versoes(id)),
+                button(text("Excluir").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Excluir(Some(id))),
             ]
         }
         .spacing(6)
         .align_y(Center);
 
         let topo = row![
-            container(text(format!("Versão {}", versoes::rotulo(c.versao))).size(12)).padding([2, 8]).style(container::bordered_box),
+            container(text(format!("Versão {}", versoes::rotulo(c.versao))).fonte(Tipo::Pequeno, 12)).padding([2, 8]).style(container::bordered_box),
             space::horizontal(),
             acoes,
         ]
@@ -502,7 +512,7 @@ impl Checklists {
         let col = column![
             topo,
             view_detalhes(c, MAX_ITENS_CARTAO),
-            text(format!("Atualizada em {}{quem}", historico::hora_local(&c.atualizado_em))).size(11).style(text::secondary),
+            text(format!("Atualizada em {}{quem}", historico::hora_local(&c.atualizado_em))).fonte(Tipo::Notas, 11).style(text::secondary),
         ]
         .spacing(6);
         container(col).padding([10, 12]).width(Fill).style(container::rounded_box).into()
@@ -510,13 +520,13 @@ impl Checklists {
 
     fn view_form<'a>(&'a self, f: &'a Formulario) -> Element<'a, Msg> {
         let titulo = row![
-            button(text("← Voltar").size(12)).padding([4, 10]).style(button::text).on_press(Msg::Voltar),
-            text(if f.id.is_some() { "Editar CheckList" } else { "Criar CheckList" }).size(16).font(NEGRITO),
+            button(text("← Voltar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(Msg::Voltar),
+            text(if f.id.is_some() { "Editar CheckList" } else { "Criar CheckList" }).fonte_negrito(Tipo::Titulos, 16),
             text(match f.id {
                 Some(_) => format!("versão {} · salvar com alterações cria a {}", versoes::rotulo(f.versao), versoes::rotulo(f.versao + 1)),
                 None => "será a versão 1.0".to_string(),
             })
-            .size(12)
+            .fonte(Tipo::Pequeno, 12)
             .style(text::secondary),
         ]
         .spacing(10)
@@ -526,21 +536,21 @@ impl Checklists {
         let mut niveis = row![].spacing(6);
         for n in NIVEIS {
             let estilo = if f.criticidades.contains(&n) { button::primary } else { button::secondary };
-            niveis = niveis.push(button(text(n.to_string()).size(14).font(NEGRITO)).padding([5, 14]).style(estilo).on_press(Msg::Criticidade(n)));
+            niveis = niveis.push(button(text(n.to_string()).fonte_negrito(Tipo::Botoes, 14)).padding([5, 14]).style(estilo).on_press(Msg::Criticidade(n)));
         }
-        let campo = |rotulo: &'a str, conteudo: Element<'a, Msg>| column![text(rotulo).size(13).font(NEGRITO), conteudo].spacing(4);
+        let campo = |rotulo: &'a str, conteudo: Element<'a, Msg>| column![text(rotulo).fonte_negrito(Tipo::Comum, 13), conteudo].spacing(4);
         let cabecalho = column![
-            campo("Nome", text_input("Ex.: Setup de máquina", &f.nome).on_input(Msg::Nome).size(13).into()),
+            campo("Nome", text_input("Ex.: Setup de máquina", &f.nome).on_input(Msg::Nome).fonte(Tipo::Campos, 13).into()),
             campo(
                 "Descrição (para que serve, quando usar)",
-                text_editor(&f.descricao).placeholder("Opcional").on_action(Msg::Descricao).size(13).height(90).into(),
+                text_editor(&f.descricao).placeholder("Opcional").on_action(Msg::Descricao).fonte(Tipo::Campos, 13).height(90).into(),
             ),
             campo(
                 "Chamada nas criticidades",
                 column![
                     niveis,
                     text("Clique para marcar ou desmarcar. Nenhum marcado = a checklist não é chamada pela criticidade.")
-                        .size(11)
+                        .fonte(Tipo::Notas, 11)
                         .style(text::secondary),
                 ]
                 .spacing(4)
@@ -557,13 +567,13 @@ impl Checklists {
             itens = itens.push(view_item(p, total, item));
         }
         if f.itens.is_empty() {
-            itens = itens.push(text("Nenhum item ainda.").size(12).style(text::secondary));
+            itens = itens.push(text("Nenhum item ainda.").fonte(Tipo::Pequeno, 12).style(text::secondary));
         }
         itens = itens.push(
-            button(text("+ Adicionar Item").size(13)).padding([6, 14]).style(button::secondary).on_press(Msg::AdicionarItem),
+            button(text("+ Adicionar Item").fonte(Tipo::Botoes, 13)).padding([6, 14]).style(button::secondary).on_press(Msg::AdicionarItem),
         );
         let col_itens = column![
-            text(format!("Itens ({total})")).size(14).font(NEGRITO),
+            text(format!("Itens ({total})")).fonte_negrito(Tipo::Subtitulos, 14),
             scrollable(itens.padding(iced::Padding::ZERO.right(16))).height(Fill),
         ]
         .spacing(8)
@@ -571,16 +581,16 @@ impl Checklists {
 
         // ---- Rodapé
         let mut rodape = row![
-            button(text(if self.gravando { "Salvando..." } else { "Salvar" }).size(13))
+            button(text(if self.gravando { "Salvando..." } else { "Salvar" }).fonte(Tipo::Botoes, 13))
                 .padding([6, 16])
                 .style(button::primary)
                 .on_press_maybe((!self.gravando).then_some(Msg::Salvar)),
-            button(text("Cancelar").size(13)).padding([6, 16]).style(button::text).on_press(Msg::Voltar),
+            button(text("Cancelar").fonte(Tipo::Botoes, 13)).padding([6, 16]).style(button::text).on_press(Msg::Voltar),
         ]
         .spacing(8)
         .align_y(Center);
         if let Some(e) = &f.erro {
-            rodape = rodape.push(text(e.as_str()).size(13).style(text::danger));
+            rodape = rodape.push(text(e.as_str()).fonte(Tipo::Comum, 13).style(text::danger));
         }
 
         column![titulo, row![cabecalho, col_itens].spacing(24).height(Fill), rodape].spacing(12).into()
@@ -596,29 +606,29 @@ fn view_detalhes(c: &Checklist, max_itens: usize) -> Element<'_, Msg> {
         format!("Chamada na criticidade {}", lista_niveis(&c.criticidades))
     };
     let topo = row![
-        text(c.nome.as_str()).size(15).font(NEGRITO),
-        text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).size(13).style(text::secondary),
-        container(text(chamada).size(12)).padding([2, 10]).style(container::bordered_box),
+        text(c.nome.as_str()).fonte_negrito(Tipo::Titulos, 15),
+        text(if n == 1 { "1 item".to_string() } else { format!("{n} itens") }).fonte(Tipo::Comum, 13).style(text::secondary),
+        container(text(chamada).fonte(Tipo::Pequeno, 12)).padding([2, 10]).style(container::bordered_box),
     ]
     .spacing(10)
     .align_y(Center);
 
     let mut col = column![topo].spacing(6);
     if !c.descricao.is_empty() {
-        col = col.push(text(c.descricao.as_str()).size(13).style(text::secondary));
+        col = col.push(text(c.descricao.as_str()).fonte(Tipo::Comum, 13).style(text::secondary));
     }
     let mut itens = Column::new().spacing(2);
     for (i, item) in c.itens.iter().take(max_itens).enumerate() {
         itens = itens.push(
             row![
-                text(format!("{}. {}", i + 1, item.descricao)).size(13).width(Fill),
-                text(item.opcoes.join(" / ")).size(12).style(text::secondary),
+                text(format!("{}. {}", i + 1, item.descricao)).fonte(Tipo::Comum, 13).width(Fill),
+                text(item.opcoes.join(" / ")).fonte(Tipo::Pequeno, 12).style(text::secondary),
             ]
             .spacing(10),
         );
     }
     if n > max_itens {
-        itens = itens.push(text(format!("+ {} itens", n - max_itens)).size(12).style(text::secondary));
+        itens = itens.push(text(format!("+ {} itens", n - max_itens)).fonte(Tipo::Pequeno, 12).style(text::secondary));
     }
     col.push(itens).into()
 }
@@ -627,11 +637,11 @@ fn view_detalhes(c: &Checklist, max_itens: usize) -> Element<'_, Msg> {
 fn view_item(p: usize, total: usize, item: &ItemForm) -> Element<'_, Msg> {
     let id = item.id;
     let topo = row![
-        text(format!("Item {}", p + 1)).size(13).font(NEGRITO),
+        text(format!("Item {}", p + 1)).fonte_negrito(Tipo::Comum, 13),
         space::horizontal(),
-        button(text("↑").size(12)).padding([2, 8]).style(button::text).on_press_maybe((p > 0).then_some(Msg::ItemMover(id, true))),
-        button(text("↓").size(12)).padding([2, 8]).style(button::text).on_press_maybe((p + 1 < total).then_some(Msg::ItemMover(id, false))),
-        button(text("Remover item").size(11)).padding([2, 8]).style(button::text).on_press(Msg::ItemRemover(id)),
+        button(text("↑").fonte(Tipo::Botoes, 12)).padding([2, 8]).style(button::text).on_press_maybe((p > 0).then_some(Msg::ItemMover(id, true))),
+        button(text("↓").fonte(Tipo::Botoes, 12)).padding([2, 8]).style(button::text).on_press_maybe((p + 1 < total).then_some(Msg::ItemMover(id, false))),
+        button(text("Remover item").fonte(Tipo::Botoes, 11)).padding([2, 8]).style(button::text).on_press(Msg::ItemRemover(id)),
     ]
     .spacing(4)
     .align_y(Center);
@@ -639,15 +649,15 @@ fn view_item(p: usize, total: usize, item: &ItemForm) -> Element<'_, Msg> {
     let descricao = text_input("Descrição do item (o que conferir)", &item.descricao)
         .id(id_descricao(id))
         .on_input(move |s| Msg::ItemDescricao(id, s))
-        .size(13);
+        .fonte(Tipo::Campos, 13);
 
-    let mut opcoes = row![text("Respostas:").size(12).style(text::secondary)].spacing(6).align_y(Center);
+    let mut opcoes = row![text("Respostas:").fonte(Tipo::Pequeno, 12).style(text::secondary)].spacing(6).align_y(Center);
     for (n, o) in item.opcoes.iter().enumerate() {
         opcoes = opcoes.push(
             container(
                 row![
-                    text(o.as_str()).size(12),
-                    button(text("×").size(12)).padding([0, 4]).style(button::text).on_press(Msg::ItemRemoverOpcao(id, n)),
+                    text(o.as_str()).fonte(Tipo::Pequeno, 12),
+                    button(text("×").fonte(Tipo::Botoes, 12)).padding([0, 4]).style(button::text).on_press(Msg::ItemRemoverOpcao(id, n)),
                 ]
                 .spacing(2)
                 .align_y(Center),
@@ -657,22 +667,22 @@ fn view_item(p: usize, total: usize, item: &ItemForm) -> Element<'_, Msg> {
         );
     }
     if item.opcoes.is_empty() {
-        opcoes = opcoes.push(text("nenhuma").size(12).style(text::danger));
+        opcoes = opcoes.push(text("nenhuma").fonte(Tipo::Pequeno, 12).style(text::danger));
     }
     let nova = row![
         text_input("Nova opção...", &item.nova)
             .on_input(move |s| Msg::ItemNovaOpcao(id, s))
             .on_submit(Msg::ItemAdicionarOpcao(id))
-            .size(12)
+            .fonte(Tipo::Campos, 12)
             .width(150),
-        button(text("Adicionar").size(11)).padding([3, 8]).style(button::secondary).on_press(Msg::ItemAdicionarOpcao(id)),
+        button(text("Adicionar").fonte(Tipo::Botoes, 11)).padding([3, 8]).style(button::secondary).on_press(Msg::ItemAdicionarOpcao(id)),
     ]
     .spacing(4)
     .align_y(Center);
 
-    let mut modelos = row![text("Modelos:").size(11).style(text::secondary)].spacing(4).align_y(Center);
+    let mut modelos = row![text("Modelos:").fonte(Tipo::Notas, 11).style(text::secondary)].spacing(4).align_y(Center);
     for (m, modelo) in MODELOS_OPCOES.iter().enumerate() {
-        modelos = modelos.push(button(text(modelo.join(" / ")).size(11)).padding([2, 6]).style(button::text).on_press(Msg::ItemModelo(id, m)));
+        modelos = modelos.push(button(text(modelo.join(" / ")).fonte(Tipo::Botoes, 11)).padding([2, 6]).style(button::text).on_press(Msg::ItemModelo(id, m)));
     }
 
     container(column![topo, descricao, opcoes.wrap(), nova, modelos.wrap()].spacing(6))

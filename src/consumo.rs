@@ -26,7 +26,7 @@ pub struct Periodo {
 }
 
 /// Qual data do pedido decide se ele entra no período.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum BaseData {
     /// Data de entrega; o pedido sem data de entrega vai pela data da venda.
     #[default]

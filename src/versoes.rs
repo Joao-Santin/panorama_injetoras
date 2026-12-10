@@ -14,7 +14,11 @@ use iced::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{api::Servidor, historico, qualidade::NEGRITO};
+use crate::{
+    api::Servidor,
+    fontes::{ComFonte, Tipo},
+    historico,
+};
 
 /// Versão `n` (1, 2, 3...) como aparece na tela: 1 → "1.0", 10 → "1.9", 11 → "2.0".
 pub fn rotulo(n: u32) -> String {
@@ -78,15 +82,15 @@ impl<T> Visor<T> {
         corpo: impl Fn(&'a T) -> Element<'a, M>,
     ) -> Element<'a, M> {
         let topo = row![
-            button(text("← Voltar").size(12)).padding([4, 10]).style(button::text).on_press(voltar),
-            text(titulo).size(16).font(NEGRITO),
+            button(text("← Voltar").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::text).on_press(voltar),
+            text(titulo).fonte_negrito(Tipo::Titulos, 16),
         ]
         .spacing(10)
         .align_y(Center);
         let versoes = match &self.versoes {
-            None => return column![topo, text("Carregando versões...").size(13).style(text::secondary)].spacing(12).into(),
-            Some(Err(e)) => return column![topo, text(format!("Não consegui ler as versões: {e}")).size(13).style(text::danger)].spacing(12).into(),
-            Some(Ok(v)) if v.is_empty() => return column![topo, text("Nenhuma versão guardada.").size(13).style(text::secondary)].spacing(12).into(),
+            None => return column![topo, text("Carregando versões...").fonte(Tipo::Comum, 13).style(text::secondary)].spacing(12).into(),
+            Some(Err(e)) => return column![topo, text(format!("Não consegui ler as versões: {e}")).fonte(Tipo::Comum, 13).style(text::danger)].spacing(12).into(),
+            Some(Ok(v)) if v.is_empty() => return column![topo, text("Nenhuma versão guardada.").fonte(Tipo::Comum, 13).style(text::secondary)].spacing(12).into(),
             Some(Ok(v)) => v,
         };
         let p = self.atual.min(versoes.len() - 1);
@@ -96,11 +100,11 @@ impl<T> Visor<T> {
         // ---- Lista de versões (a mais nova em cima)
         let mut lista = Column::new().spacing(4);
         for (i, x) in versoes.iter().enumerate() {
-            let mut nome = row![text(format!("Versão {}", rotulo(x.versao))).size(13).font(NEGRITO)].spacing(6).align_y(Center);
+            let mut nome = row![text(format!("Versão {}", rotulo(x.versao))).fonte_negrito(Tipo::Comum, 13)].spacing(6).align_y(Center);
             if i == 0 {
-                nome = nome.push(text("atual").size(11).style(text::success));
+                nome = nome.push(text("atual").fonte(Tipo::Notas, 11).style(text::success));
             }
-            let linha = column![nome, text(format!("{}{}", historico::hora_local(&x.criado_em), quem(x))).size(11)].spacing(1);
+            let linha = column![nome, text(format!("{}{}", historico::hora_local(&x.criado_em), quem(x))).fonte(Tipo::Notas, 11)].spacing(1);
             lista = lista.push(
                 button(linha)
                     .width(Fill)
@@ -116,26 +120,26 @@ impl<T> Visor<T> {
 
         // ---- A versão escolhida
         let situacao = if p == 0 {
-            text("Versão atual").size(12).style(text::success)
+            text("Versão atual").fonte(Tipo::Pequeno, 12).style(text::success)
         } else {
             let seguinte = &versoes[p - 1];
             text(format!("Substituída pela {} em {}", rotulo(seguinte.versao), historico::hora_local(&seguinte.criado_em)))
-                .size(12)
+                .fonte(Tipo::Pequeno, 12)
                 .style(text::warning)
         };
         let navegar = row![
-            button(text("◀ Anterior").size(12))
+            button(text("◀ Anterior").fonte(Tipo::Botoes, 12))
                 .padding([4, 10])
                 .style(button::secondary)
                 .on_press_maybe((p + 1 < versoes.len()).then(|| escolher(p + 1))),
-            text(format!("Versão {}", rotulo(v.versao))).size(18).font(NEGRITO),
-            button(text("Próxima ▶").size(12)).padding([4, 10]).style(button::secondary).on_press_maybe((p > 0).then(|| escolher(p - 1))),
+            text(format!("Versão {}", rotulo(v.versao))).fonte_negrito(Tipo::Titulos, 18),
+            button(text("Próxima ▶").fonte(Tipo::Botoes, 12)).padding([4, 10]).style(button::secondary).on_press_maybe((p > 0).then(|| escolher(p - 1))),
             space::horizontal(),
             situacao,
         ]
         .spacing(10)
         .align_y(Center);
-        let salva = text(format!("Salva em {}{}", historico::hora_local(&v.criado_em), quem(v))).size(12).style(text::secondary);
+        let salva = text(format!("Salva em {}{}", historico::hora_local(&v.criado_em), quem(v))).fonte(Tipo::Pequeno, 12).style(text::secondary);
         let detalhe = column![
             navegar,
             salva,

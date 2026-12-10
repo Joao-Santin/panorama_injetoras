@@ -2579,6 +2579,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dotenvy",
+ "fontdb",
  "futures",
  "iced",
  "reqwest",
