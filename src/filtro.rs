@@ -55,24 +55,6 @@ impl std::fmt::Display for TipoUso {
     }
 }
 
-/// Opção de uma lista de escolha que pode ficar sem nada escolhido ("Qualquer").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Opcao<T>(pub Option<T>);
-
-impl<T: std::fmt::Display> std::fmt::Display for Opcao<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
-            Some(v) => v.fmt(f),
-            None => f.write_str("Qualquer"),
-        }
-    }
-}
-
-/// Lista de opções para um `pick_list`, começando por "Qualquer".
-pub fn opcoes<T: Clone>(itens: impl IntoIterator<Item = T>) -> Vec<Opcao<T>> {
-    std::iter::once(Opcao(None)).chain(itens.into_iter().map(|v| Opcao(Some(v)))).collect()
-}
-
 /// Mudanças no filtro, vindas do painel.
 #[derive(Debug, Clone)]
 pub enum AcaoFiltro {
@@ -140,6 +122,27 @@ impl Filtro {
             && self.tipo.is_none_or(|t| t == TipoUso::do_codigo(cod))
             && self.tags.iter().all(|t| tags.iter().any(|x| x.trim().eq_ignore_ascii_case(t.trim())))
     }
+}
+
+/// Campo do painel de filtro em que se digita para achar a opção.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CampoFiltro {
+    Categoria,
+    Tipo,
+    Tag,
+}
+
+/// Opções compatíveis com o texto digitado, da mais parecida para a menos (empate: a mais curta, depois A–Z),
+/// no máximo `max`, e quantas eram ao todo. Texto vazio não sugere nada.
+pub fn sugerir<'a>(texto: &str, opcoes: impl IntoIterator<Item = &'a str>, max: usize) -> (Vec<&'a str>, usize) {
+    let busca = Busca::nova(texto);
+    if busca.vazia() {
+        return (Vec::new(), 0);
+    }
+    let mut achadas: Vec<(i64, &str)> = opcoes.into_iter().filter_map(|o| Some((busca.nota([o])?, o))).collect();
+    achadas.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.chars().count().cmp(&y.1.chars().count())).then_with(|| x.1.cmp(y.1)));
+    let total = achadas.len();
+    (achadas.into_iter().take(max).map(|(_, o)| o).collect(), total)
 }
 
 // ========================================================== busca fuzzy ===
@@ -302,6 +305,15 @@ mod testes {
         assert!(nota("tpo", &["TAMPA PRETA DO CORPO"]).is_none(), "letras espalhadas demais");
         // Sem acento e sem diferenciar maiúsculas.
         assert!(nota("succao", &["BOMBA DE SUCÇÃO"]).is_some());
+    }
+
+    #[test]
+    fn sugere_as_mais_parecidas_primeiro() {
+        let tags = ["Prime", "Biplas", "Primavera", "Linha Premium", "Outra"];
+        assert_eq!(sugerir("", tags, 8), (vec![], 0));
+        assert_eq!(sugerir("prim", tags, 8), (vec!["Prime", "Primavera", "Linha Premium"], 3), "trecho igual antes das letras espalhadas");
+        assert_eq!(sugerir("prm", tags, 1), (vec!["Prime"], 3), "por aproximação, limitado a 1");
+        assert_eq!(sugerir("xyz", tags, 8), (vec![], 0));
     }
 
     #[test]

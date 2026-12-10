@@ -32,7 +32,7 @@ use crate::{
     consumo::{self, Atalho, BaseData, ConsumoPeriodo, Periodo},
     conta::{self, Cadastro, Conta},
     estrutura::{self, Estrutura, MaterialSomado, No, TipoNo},
-    filtro::{self, AcaoFiltro, Busca, Filtro, Opcao, TipoUso},
+    filtro::{self, AcaoFiltro, Busca, CampoFiltro, Filtro, TipoUso},
     fmt,
     fontes::{self, ComFonte, Tipo},
     historico::{self, ClienteAtivo, Registro},
@@ -196,6 +196,35 @@ impl Tabela {
         }
     }
 }
+
+/// Texto digitado nos campos do filtro que se escolhem buscando (ainda sem escolher).
+#[derive(Debug, Default)]
+struct Digitado {
+    categoria: String,
+    tipo: String,
+    tag: String,
+}
+
+impl Digitado {
+    fn de(&self, campo: CampoFiltro) -> &str {
+        match campo {
+            CampoFiltro::Categoria => &self.categoria,
+            CampoFiltro::Tipo => &self.tipo,
+            CampoFiltro::Tag => &self.tag,
+        }
+    }
+
+    fn de_mut(&mut self, campo: CampoFiltro) -> &mut String {
+        match campo {
+            CampoFiltro::Categoria => &mut self.categoria,
+            CampoFiltro::Tipo => &mut self.tipo,
+            CampoFiltro::Tag => &mut self.tag,
+        }
+    }
+}
+
+/// Quantas opções o campo do filtro sugere enquanto se digita.
+const MAX_SUGESTOES_FILTRO: usize = 8;
 
 /// Painel "Perfil de visualização" de uma tabela.
 #[derive(Debug, Default)]
@@ -461,6 +490,10 @@ pub enum Message {
     /// Abre (ou fecha) o painel "Filtro de busca" da tabela.
     ModoFiltro(Tabela, bool),
     Filtro(Tabela, AcaoFiltro),
+    /// Texto digitado num campo do filtro (categoria, tipo de uso ou tag) para achar a opção.
+    FiltroDigitado(Tabela, CampoFiltro, String),
+    /// Enter no campo: escolhe a opção mais parecida com o que foi digitado.
+    FiltroEnter(Tabela, CampoFiltro),
     /// Período da coluna "Venda por Período" da tabela.
     Periodo(Tabela, AcaoPeriodo),
     /// Zera o filtro e desliga as opções "Somente..." e "Juntar locais" da tabela.
@@ -836,6 +869,9 @@ pub struct App {
     modo_filtro_nec: bool,
     filtro_prod: Filtro,
     modo_filtro_prod: bool,
+    /// O que está digitado nos campos de categoria, tipo de uso e tag do filtro de cada tabela.
+    digitado_nec: Digitado,
+    digitado_prod: Digitado,
     /// Período da "Venda por Período" de cada tabela (pedidos de venda concluídos).
     periodo_nec: Periodo,
     periodo_prod: Periodo,
@@ -1134,6 +1170,8 @@ impl App {
             modo_filtro_nec: false,
             filtro_prod: Filtro::default(),
             modo_filtro_prod: false,
+            digitado_nec: Digitado::default(),
+            digitado_prod: Digitado::default(),
             periodo_nec: Periodo::default(),
             periodo_prod: Periodo::default(),
             base_nec: BaseData::default(),
@@ -1488,10 +1526,39 @@ impl App {
                     return self.fechar_editor_cor(true);
                 }
             }
-            Message::Filtro(Tabela::Necessidades, acao) => self.filtro_nec.aplicar(acao),
-            Message::Filtro(Tabela::Produtos, acao) => {
-                self.filtro_prod.aplicar(acao);
-                return self.ir_para_pagina_prod(0);
+            Message::Filtro(tabela, acao) => {
+                // Escolheu a opção: o texto digitado para achá-la some.
+                let digitado = self.digitado_mut(tabela);
+                match &acao {
+                    AcaoFiltro::Categoria(_) => digitado.categoria.clear(),
+                    AcaoFiltro::Tipo(_) => digitado.tipo.clear(),
+                    AcaoFiltro::AdicionarTag(_) => digitado.tag.clear(),
+                    AcaoFiltro::Limpar => *digitado = Digitado::default(),
+                    AcaoFiltro::Prefixo(_) | AcaoFiltro::RemoverTag(_) => {}
+                }
+                match tabela {
+                    Tabela::Necessidades => self.filtro_nec.aplicar(acao),
+                    Tabela::Produtos => {
+                        self.filtro_prod.aplicar(acao);
+                        return self.ir_para_pagina_prod(0);
+                    }
+                }
+            }
+            Message::FiltroDigitado(tabela, campo, s) => *self.digitado_mut(tabela).de_mut(campo) = s,
+            Message::FiltroEnter(tabela, campo) => {
+                let Some(a) = &self.analise else { return Task::none() };
+                let candidatos = self.candidatos_filtro(a, tabela, campo);
+                let texto = match tabela {
+                    Tabela::Necessidades => self.digitado_nec.de(campo),
+                    Tabela::Produtos => self.digitado_prod.de(campo),
+                };
+                let acao = filtro::sugerir(texto, candidatos.iter().map(String::as_str), 1)
+                    .0
+                    .first()
+                    .and_then(|s| acao_do_campo(campo, s));
+                if let Some(acao) = acao {
+                    return self.update(Message::Filtro(tabela, acao));
+                }
             }
             Message::Periodo(tabela, acao) => {
                 let atual = match tabela {
@@ -1556,6 +1623,7 @@ impl App {
             }
             Message::LimparFiltros(Tabela::Necessidades) => {
                 self.filtro_nec.aplicar(AcaoFiltro::Limpar);
+                self.digitado_nec = Digitado::default();
                 self.so_faltas = false;
                 if self.juntar_locais_nec {
                     return self.update(Message::JuntarLocaisNec(false));
@@ -1563,6 +1631,7 @@ impl App {
             }
             Message::LimparFiltros(Tabela::Produtos) => {
                 self.filtro_prod.aplicar(AcaoFiltro::Limpar);
+                self.digitado_prod = Digitado::default();
                 self.so_usados = false;
                 self.so_negativos = false;
                 self.juntar_locais = false;
@@ -3850,50 +3919,9 @@ impl App {
             Tabela::Produtos => (&self.filtro_prod, self.ativos_prod()),
         };
         let acao = move |acao: AcaoFiltro| Message::Filtro(tabela, acao);
-
-        // Categorias e tags que existem na própria tabela.
-        let (categorias, tags): (BTreeSet<String>, BTreeSet<String>) = match tabela {
-            Tabela::Necessidades => {
-                let linhas = self.simulado.linhas.iter().filter(|n| !n.mao_de_obra);
-                (
-                    linhas.clone().map(|n| n.categoria.clone()).collect(),
-                    linhas.flat_map(|n| n.tags.iter().map(|t| t.trim().to_string())).collect(),
-                )
-            }
-            Tabela::Produtos => (
-                a.produtos.values().map(|p| a.categoria_de(p.cod_categoria).to_string()).collect(),
-                a.produtos.values().flat_map(|p| p.tags.iter().map(|t| t.trim().to_string())).collect(),
-            ),
-        };
-        let tags_livres: Vec<String> =
-            tags.into_iter().filter(|t| !t.is_empty() && !f.tags.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
-
-        let categoria = pick_list(filtro::opcoes(categorias), Some(Opcao(f.categoria.clone())), move |o: Opcao<String>| {
-            acao(AcaoFiltro::Categoria(o.0))
-        })
-        .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
-        .width(Fill);
-        let tipo = pick_list(filtro::opcoes(TipoUso::TODOS), Some(Opcao(f.tipo)), move |o: Opcao<TipoUso>| {
-            acao(AcaoFiltro::Tipo(o.0))
-        })
-        .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
-        .width(Fill);
         let prefixo = text_input("Ex.: 21; 20 (pesquisa múltipla) ou 21 (pesquisa única)", &f.prefixo)
             .on_input(move |s| acao(AcaoFiltro::Prefixo(s)))
             .fonte(Tipo::Campos, 13)
-            .width(Fill);
-        let escolhidas = iced::widget::Row::with_children(f.tags.iter().map(|t| {
-            button(text(format!("{t}  ×")).fonte(Tipo::Botoes, 12))
-                .padding([2, 8])
-                .style(button::secondary)
-                .on_press(acao(AcaoFiltro::RemoverTag(t.clone())))
-                .into()
-        }))
-        .spacing(6)
-        .wrap();
-        let nova_tag = pick_list(tags_livres, None::<String>, move |t| acao(AcaoFiltro::AdicionarTag(t)))
-            .placeholder("Adicionar tag...")
-            .text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos))
             .width(Fill);
 
         let mut col = column![
@@ -3901,10 +3929,10 @@ impl App {
             text("Vale junto com a barra de busca. Itens precisam atender a todos os campos preenchidos.")
                 .fonte(Tipo::Pequeno, 12)
                 .style(text::secondary),
-            campo_filtro("Categoria", categoria),
+            campo_filtro("Categoria", self.view_campo_busca(a, tabela, CampoFiltro::Categoria)),
             campo_filtro("Código próprio começa com (2 primeiros dígitos)", prefixo),
-            campo_filtro("Tipo de uso (pelo 1º dígito do código próprio)", tipo),
-            campo_filtro("Tags (palavras-chave) — precisa ter todas", column![nova_tag, escolhidas].spacing(6)),
+            campo_filtro("Tipo de uso (pelo 1º dígito do código próprio)", self.view_campo_busca(a, tabela, CampoFiltro::Tipo)),
+            campo_filtro("Tags (palavras-chave) — precisa ter todas", self.view_campo_busca(a, tabela, CampoFiltro::Tag)),
             rule::horizontal(1),
         ]
         .spacing(10);
@@ -3939,6 +3967,122 @@ impl App {
             .height(Fill)
             .style(container::bordered_box)
             .into()
+    }
+
+    fn filtro_de(&self, tabela: Tabela) -> &Filtro {
+        match tabela {
+            Tabela::Necessidades => &self.filtro_nec,
+            Tabela::Produtos => &self.filtro_prod,
+        }
+    }
+
+    fn digitado_mut(&mut self, tabela: Tabela) -> &mut Digitado {
+        match tabela {
+            Tabela::Necessidades => &mut self.digitado_nec,
+            Tabela::Produtos => &mut self.digitado_prod,
+        }
+    }
+
+    /// Opções que o campo do filtro pode sugerir: as categorias e tags que existem na
+    /// própria tabela (ou os tipos de uso), menos as que já estão escolhidas.
+    fn candidatos_filtro(&self, a: &Analise, tabela: Tabela, campo: CampoFiltro) -> Vec<String> {
+        let f = self.filtro_de(tabela);
+        let linhas = || self.simulado.linhas.iter().filter(|n| !n.mao_de_obra);
+        match campo {
+            CampoFiltro::Tipo => TipoUso::TODOS.into_iter().filter(|t| f.tipo != Some(*t)).map(|t| t.to_string()).collect(),
+            CampoFiltro::Categoria => {
+                let todas: BTreeSet<String> = match tabela {
+                    Tabela::Necessidades => linhas().map(|n| n.categoria.clone()).collect(),
+                    Tabela::Produtos => a.produtos.values().map(|p| a.categoria_de(p.cod_categoria).to_string()).collect(),
+                };
+                todas.into_iter().filter(|c| !c.trim().is_empty() && f.categoria.as_ref() != Some(c)).collect()
+            }
+            CampoFiltro::Tag => {
+                let todas: BTreeSet<String> = match tabela {
+                    Tabela::Necessidades => linhas().flat_map(|n| n.tags.iter().map(|t| t.trim().to_string())).collect(),
+                    Tabela::Produtos => a.produtos.values().flat_map(|p| p.tags.iter().map(|t| t.trim().to_string())).collect(),
+                };
+                todas.into_iter().filter(|t| !t.is_empty() && !f.tags.iter().any(|x| x.eq_ignore_ascii_case(t))).collect()
+            }
+        }
+    }
+
+    /// Campo do filtro que se escolhe digitando: mostra o que já está escolhido (× tira),
+    /// o campo e, enquanto há texto, as opções compatíveis (busca por aproximação),
+    /// da mais parecida para a menos. Clicar escolhe; Enter escolhe a primeira.
+    fn view_campo_busca<'a>(&'a self, a: &'a Analise, tabela: Tabela, campo: CampoFiltro) -> Element<'a, Message> {
+        let f = self.filtro_de(tabela);
+        let digitado = match tabela {
+            Tabela::Necessidades => self.digitado_nec.de(campo),
+            Tabela::Produtos => self.digitado_prod.de(campo),
+        };
+        let (escolhidas, placeholder, nome): (Vec<(String, AcaoFiltro)>, &str, &str) = match campo {
+            CampoFiltro::Categoria => (
+                f.categoria.iter().map(|c| (c.clone(), AcaoFiltro::Categoria(None))).collect(),
+                if f.categoria.is_some() { "Digite para trocar a categoria..." } else { "Digite para buscar a categoria..." },
+                "categoria",
+            ),
+            CampoFiltro::Tipo => (
+                f.tipo.iter().map(|t| (t.to_string(), AcaoFiltro::Tipo(None))).collect(),
+                if f.tipo.is_some() { "Digite para trocar o tipo de uso..." } else { "Digite para buscar o tipo de uso..." },
+                "tipo de uso",
+            ),
+            CampoFiltro::Tag => (
+                f.tags.iter().map(|t| (t.clone(), AcaoFiltro::RemoverTag(t.clone()))).collect(),
+                "Digite para buscar e adicionar uma tag...",
+                "tag",
+            ),
+        };
+
+        let mut col = column![
+            text_input(placeholder, digitado)
+                .on_input(move |s| Message::FiltroDigitado(tabela, campo, s))
+                .on_submit(Message::FiltroEnter(tabela, campo))
+                .fonte(Tipo::Campos, 13)
+                .width(Fill),
+        ]
+        .spacing(4);
+
+        if !digitado.trim().is_empty() {
+            let candidatos = self.candidatos_filtro(a, tabela, campo);
+            let (sugestoes, total) = filtro::sugerir(digitado, candidatos.iter().map(String::as_str), MAX_SUGESTOES_FILTRO);
+            if sugestoes.is_empty() {
+                col = col.push(text(format!("Nenhuma {nome} compatível.")).fonte(Tipo::Pequeno, 12).style(text::secondary));
+            }
+            for (i, s) in sugestoes.iter().enumerate() {
+                let estilo: EstiloBotao = if i == 0 { button::secondary } else { button::text };
+                col = col.push(
+                    button(text(s.to_string()).fonte(Tipo::Campos, 13))
+                        .width(Fill)
+                        .padding([3, 8])
+                        .style(estilo)
+                        .on_press_maybe(acao_do_campo(campo, s).map(|acao| Message::Filtro(tabela, acao))),
+                );
+            }
+            if !sugestoes.is_empty() {
+                let mais = match total - sugestoes.len() {
+                    0 => String::new(),
+                    1 => " · +1 outra: continue digitando para refinar".into(),
+                    n => format!(" · +{n} outras: continue digitando para refinar"),
+                };
+                col = col.push(text(format!("Enter escolhe a primeira{mais}")).fonte(Tipo::Pequeno, 11).style(text::secondary));
+            }
+        }
+
+        if !escolhidas.is_empty() {
+            col = col.push(
+                iced::widget::Row::with_children(escolhidas.into_iter().map(|(rotulo, tirar)| {
+                    button(text(format!("{rotulo}  ×")).fonte(Tipo::Botoes, 12))
+                        .padding([2, 8])
+                        .style(button::primary)
+                        .on_press(Message::Filtro(tabela, tirar))
+                        .into()
+                }))
+                .spacing(6)
+                .wrap(),
+            );
+        }
+        col.into()
     }
 
     /// Parte "Venda por Período" do painel de filtro: as duas datas, com calendário, e atalhos.
@@ -4999,6 +5143,15 @@ fn botao_filtro<'a>(tabela: Tabela, aberto: bool, ativos: usize) -> Element<'a, 
 }
 
 /// Linha do painel de filtro: rótulo em cima, campo embaixo.
+/// Mudança no filtro ao escolher a opção `escolhida` (como aparece na sugestão) do campo.
+fn acao_do_campo(campo: CampoFiltro, escolhida: &str) -> Option<AcaoFiltro> {
+    Some(match campo {
+        CampoFiltro::Categoria => AcaoFiltro::Categoria(Some(escolhida.to_string())),
+        CampoFiltro::Tag => AcaoFiltro::AdicionarTag(escolhida.to_string()),
+        CampoFiltro::Tipo => AcaoFiltro::Tipo(Some(TipoUso::TODOS.into_iter().find(|t| t.to_string() == escolhida)?)),
+    })
+}
+
 fn campo_filtro<'a>(rotulo: &'a str, campo: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     column![text(rotulo).fonte(Tipo::Pequeno, 12).style(text::secondary), campo.into()].spacing(4).into()
 }
