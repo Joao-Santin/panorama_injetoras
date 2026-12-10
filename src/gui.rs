@@ -442,6 +442,8 @@ type Envio = (Pedido, oneshot::Sender<Result<Resposta, String>>);
 pub enum Message {
     /// Aba Qualidade (as mensagens dela ficam em `qualidade`).
     Qualidade(qualidade::Msg),
+    /// Ctrl+V em qualquer lugar do programa (ver `Qualidade::colar`).
+    CtrlV,
     Atualizar,
     AtualizarTrello,
     /// Resposta ao pedido de sincronização feito ao servidor.
@@ -1262,7 +1264,19 @@ impl App {
         if self.conta.is_none() {
             return Subscription::none();
         }
-        Subscription::run_with((self.servidor.clone(), self.usuario.clone()), notificacoes::fluxo).map(Message::Aviso)
+        Subscription::batch([
+            Subscription::run_with((self.servidor.clone(), self.usuario.clone()), notificacoes::fluxo).map(Message::Aviso),
+            // Mesmo com um campo de texto em foco (ele cola o texto; aqui só se cola imagem ou arquivo).
+            iced::event::listen_with(|evento, _, _| match evento {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. })
+                    if modifiers.command()
+                        && matches!(key.as_ref(), iced::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v")) =>
+                {
+                    Some(Message::CtrlV)
+                }
+                _ => None,
+            }),
+        ])
     }
 
     fn titulo(&self) -> String {
@@ -1475,6 +1489,8 @@ impl App {
                 }
             }
             Message::Qualidade(m) => return self.qualidade.update(m).map(Message::Qualidade),
+            Message::CtrlV if self.aberta(Aba::Qualidade) => return self.qualidade.colar().map(Message::Qualidade),
+            Message::CtrlV => {}
             Message::BuscaNec(s) => self.busca_nec = s,
             Message::SoFaltas(b) => self.so_faltas = b,
             // Escolher a ordem na lista desfaz a ordenação pelo cabeçalho.
@@ -2772,6 +2788,7 @@ impl App {
                 "simulacoes" => carregar_simulacoes(),
                 "dados_op" => qualidade::carregar_dados_op().map(Message::Qualidade),
                 "checklists" => qualidade::carregar_checklists().map(Message::Qualidade),
+                "fiqi" => qualidade::carregar_fiqi().map(Message::Qualidade),
                 "parciais" => Task::batch([carregar_parciais(), self.carregar_confirmacoes()]),
                 "historico" if self.aberta(Aba::Configuracoes) && self.cfg_sub == SubConfig::Historico => {
                     Task::batch([self.carregar_historico(false), carregar_usuarios_hist()])

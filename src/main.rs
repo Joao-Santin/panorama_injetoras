@@ -34,6 +34,7 @@ mod conta;
 mod estrutura;
 mod filtro;
 mod fmt;
+mod fiqi;
 mod fontes;
 mod formula;
 mod gui;

@@ -2,12 +2,13 @@
 //!
 //! - **Dados P/ OP** (`/api/panorama/dados-op` no servidor): para um ou mais
 //!   produtos (um "grupo"), o nível de criticidade (1 a 6), a checklist de
-//!   criticidade, a checklist de setup, o tipo de volume (um produto do
+//!   criticidade, a checklist de setup, a FIQI, o tipo de volume (um produto do
 //!   cadastro, ex.: a caixa), a quantidade por volume e as atenções.
 //!   Cada produto fica em no máximo um registro. O terminal de operação lê esses
 //!   dados; só grava quem tem a tela Qualidade liberada.
 //! - **CheckLists Inspeção Qualidade**: modelos de checklist (ver `checklists`).
-//! - **FIQI** (Ficha Inspeção Qualidade Individual): ainda sem conteúdo.
+//! - **FIQI** (Ficha Inspeção Qualidade Individual): ferramentas, inspeção, operação,
+//!   observações e anexos (ver `fiqi`). Cada registro de Dados P/ OP escolhe a FIQI dos produtos.
 
 use std::collections::HashMap;
 
@@ -27,6 +28,7 @@ use crate::{
     fontes::{self, ComFonte, Tipo},
     api::{ErroHttp, Servidor},
     checklists::{self, Checklists},
+    fiqi::{self, Fiqis},
     filtro::Busca,
     fmt, historico,
     modelo::Produto,
@@ -53,6 +55,8 @@ pub struct DadoOp {
     pub checklist_criticidade: Option<i64>,
     #[serde(default)]
     pub checklist_setup: Option<i64>,
+    #[serde(default)]
+    pub fiqi: Option<i64>,
     pub tipo_volume: i64,
     pub qtd_volume: f64,
     #[serde(default)]
@@ -72,6 +76,7 @@ pub struct Campos {
     pub criticidade: u8,
     pub checklist_criticidade: Option<i64>,
     pub checklist_setup: Option<i64>,
+    pub fiqi: Option<i64>,
     pub tipo_volume: i64,
     pub qtd_volume: f64,
     pub atencoes: String,
@@ -152,6 +157,7 @@ pub struct Formulario {
     criticidade: Option<u8>,
     checklist_criticidade: Option<i64>,
     checklist_setup: Option<i64>,
+    fiqi: Option<i64>,
     tipo_volume: Option<i64>,
     busca_volume: String,
     qtd_volume: String,
@@ -168,6 +174,7 @@ impl Formulario {
             criticidade: Some(d.criticidade),
             checklist_criticidade: d.checklist_criticidade,
             checklist_setup: d.checklist_setup,
+            fiqi: d.fiqi,
             tipo_volume: Some(d.tipo_volume),
             qtd_volume: fmt::qtd(d.qtd_volume),
             atencoes: text_editor::Content::with_text(&d.atencoes),
@@ -188,6 +195,7 @@ impl Formulario {
             criticidade,
             checklist_criticidade: self.checklist_criticidade,
             checklist_setup: self.checklist_setup,
+            fiqi: self.fiqi,
             tipo_volume,
             qtd_volume,
             atencoes: self.atencoes.text().trim().to_string(),
@@ -199,6 +207,8 @@ impl Formulario {
 pub struct Qualidade {
     sub: Sub,
     checklists: Checklists,
+    /// Subtela "FIQI".
+    fiqis: Fiqis,
     lista: Vec<DadoOp>,
     carregado: bool,
     erro: Option<String>,
@@ -216,6 +226,8 @@ pub enum Msg {
     Sub(Sub),
     /// Subtela "CheckLists Inspeção Qualidade".
     Checklist(checklists::Msg),
+    /// Subtela "FIQI".
+    Fiqi(fiqi::Msg),
     /// Dados p/ OP (só eles).
     Lista(Result<Vec<DadoOp>, String>),
     Atualizar,
@@ -234,6 +246,8 @@ pub enum Msg {
     Criticidade(u8),
     ChecklistCriticidade(Option<i64>),
     ChecklistSetup(Option<i64>),
+    /// FIQI escolhida no formulário de Dados P/ OP.
+    FiqiDoRegistro(Option<i64>),
     BuscaVolume(String),
     TipoVolume(Option<i64>),
     QtdVolume(String),
@@ -263,7 +277,7 @@ pub(crate) fn em_segundo_plano<T: Send + 'static, M: Send + 'static>(
 
 /// Relê tudo da aba (ao abrir).
 pub fn carregar() -> Task<Msg> {
-    Task::batch([carregar_dados_op(), carregar_checklists()])
+    Task::batch([carregar_dados_op(), carregar_checklists(), carregar_fiqi()])
 }
 
 pub fn carregar_dados_op() -> Task<Msg> {
@@ -274,8 +288,12 @@ pub fn carregar_checklists() -> Task<Msg> {
     checklists::carregar().map(Msg::Checklist)
 }
 
+pub fn carregar_fiqi() -> Task<Msg> {
+    fiqi::carregar().map(Msg::Fiqi)
+}
+
 /// Melhores produtos para a busca (mais parecidos primeiro), sem os de `fora`.
-fn buscar<'a>(produtos: &'a HashMap<i64, Produto>, texto: &str, max: usize, fora: impl Fn(i64) -> bool) -> Vec<&'a Produto> {
+pub(crate) fn buscar<'a>(produtos: &'a HashMap<i64, Produto>, texto: &str, max: usize, fora: impl Fn(i64) -> bool) -> Vec<&'a Produto> {
     let busca = Busca::nova(texto);
     if busca.vazia() {
         return Vec::new();
@@ -302,29 +320,58 @@ impl std::fmt::Display for OpcaoChecklist {
     }
 }
 
+/// Lista de escolha com "Nenhuma" e as `opcoes` (id, nome). A escolhida que não está na
+/// lista (ex.: ainda carregando) aparece com `nome_de`; sem opções, mostra `aviso`.
+fn seletor<'a>(
+    opcoes: Vec<(i64, String)>,
+    escolhida: Option<i64>,
+    nome_de: impl Fn(i64) -> String,
+    aviso: &'static str,
+    msg: fn(Option<i64>) -> Msg,
+) -> Element<'a, Msg> {
+    let vazia = opcoes.is_empty();
+    let mut lista = vec![OpcaoChecklist { id: None, nome: "Nenhuma".into() }];
+    lista.extend(opcoes.into_iter().map(|(id, nome)| OpcaoChecklist { id: Some(id), nome }));
+    let atual = match escolhida {
+        None => lista[0].clone(),
+        Some(id) => lista.iter().find(|o| o.id == Some(id)).cloned().unwrap_or_else(|| OpcaoChecklist { id: Some(id), nome: nome_de(id) }),
+    };
+    let mut col = column![
+        pick_list(lista, Some(atual), move |o: OpcaoChecklist| msg(o.id))
+            .text_size(fontes::tamanho(Tipo::Campos, 13))
+            .font(fontes::fonte(Tipo::Campos))
+            .width(320)
+    ]
+    .spacing(4);
+    if vazia {
+        col = col.push(text(aviso).fonte(Tipo::Pequeno, 12).style(text::secondary));
+    }
+    col.into()
+}
+
 impl Qualidade {
     /// Nome da checklist, ou "CheckList N" se ela não está na lista carregada.
     fn nome_checklist(&self, id: i64) -> String {
         self.checklists.lista().iter().find(|c| c.id == id).map_or_else(|| format!("CheckList {id}"), |c| c.nome.clone())
     }
 
+    /// Nome da FIQI, ou "FIQI N" se ela não está na lista carregada.
+    fn nome_fiqi(&self, id: i64) -> String {
+        self.fiqis.lista().iter().find(|f| f.id == id).map_or_else(|| format!("FIQI {id}"), |f| f.nome.clone())
+    }
+
     /// Seletor de checklist: "Nenhuma" e as checklists criadas.
     fn seletor_checklist<'a>(&self, escolhida: Option<i64>, msg: fn(Option<i64>) -> Msg) -> Element<'a, Msg> {
-        let mut opcoes = vec![OpcaoChecklist { id: None, nome: "Nenhuma".into() }];
-        opcoes.extend(self.checklists.lista().iter().map(|c| OpcaoChecklist { id: Some(c.id), nome: c.nome.clone() }));
-        let atual = match escolhida {
-            None => opcoes[0].clone(),
-            Some(id) => opcoes
-                .iter()
-                .find(|o| o.id == Some(id))
-                .cloned()
-                .unwrap_or_else(|| OpcaoChecklist { id: Some(id), nome: self.nome_checklist(id) }),
-        };
-        let mut col = column![pick_list(opcoes, Some(atual), move |o: OpcaoChecklist| msg(o.id)).text_size(fontes::tamanho(Tipo::Campos, 13)).font(fontes::fonte(Tipo::Campos)).width(320)].spacing(4);
-        if self.checklists.lista().is_empty() {
-            col = col.push(text("Nenhuma checklist criada (subtela \"CheckLists Inspeção Qualidade\").").fonte(Tipo::Pequeno, 12).style(text::secondary));
-        }
-        col.into()
+        let opcoes = self.checklists.lista().iter().map(|c| (c.id, c.nome.clone())).collect();
+        let aviso = "Nenhuma checklist criada (subtela \"CheckLists Inspeção Qualidade\").";
+        seletor(opcoes, escolhida, |id| self.nome_checklist(id), aviso, msg)
+    }
+
+    /// Seletor de FIQI: "Nenhuma" e as FIQI criadas.
+    fn seletor_fiqi<'a>(&self, escolhida: Option<i64>) -> Element<'a, Msg> {
+        let opcoes = self.fiqis.lista().iter().map(|f| (f.id, f.nome.clone())).collect();
+        let aviso = "Nenhuma FIQI criada (subtela \"FIQI - Ficha Inspeção Qualidade Individual\").";
+        seletor(opcoes, escolhida, |id| self.nome_fiqi(id), aviso, Msg::FiqiDoRegistro)
     }
 
     /// Registro em que o produto já está, se houver.
@@ -337,6 +384,14 @@ impl Qualidade {
         (self.sub, self.busca.clone(), self.checklists.busca().to_string())
     }
 
+    /// Ctrl+V no programa: cola na FIQI em edição, se a subtela FIQI estiver aberta.
+    pub fn colar(&mut self) -> Task<Msg> {
+        if self.sub != Sub::Fiqi {
+            return Task::none();
+        }
+        self.fiqis.update(fiqi::Msg::Colar { pelo_botao: false }).map(Msg::Fiqi)
+    }
+
     pub fn restaurar_sessao(&mut self, sub: Sub, busca: String, busca_checklists: String) {
         self.sub = sub;
         self.busca = busca;
@@ -347,6 +402,7 @@ impl Qualidade {
         match msg {
             Msg::Sub(s) => self.sub = s,
             Msg::Checklist(m) => return self.checklists.update(m).map(Msg::Checklist),
+            Msg::Fiqi(m) => return self.fiqis.update(m).map(Msg::Fiqi),
             Msg::Lista(Ok(lista)) => {
                 self.lista = lista;
                 self.carregado = true;
@@ -403,6 +459,7 @@ impl Qualidade {
                     Msg::Criticidade(n) => f.criticidade = Some(n),
                     Msg::ChecklistCriticidade(c) => f.checklist_criticidade = c,
                     Msg::ChecklistSetup(c) => f.checklist_setup = c,
+                    Msg::FiqiDoRegistro(c) => f.fiqi = c,
                     Msg::BuscaVolume(s) => f.busca_volume = s,
                     Msg::TipoVolume(v) => {
                         f.tipo_volume = v;
@@ -452,7 +509,7 @@ impl Qualidade {
             (Sub::DadosOp, None, Some(f)) => self.view_form(f, produtos),
             (Sub::DadosOp, None, None) => self.view_lista(produtos),
             (Sub::Checklists, ..) => self.checklists.view().map(Msg::Checklist),
-            (Sub::Fiqi, ..) => view_fiqi(),
+            (Sub::Fiqi, ..) => self.fiqis.view(produtos).map(Msg::Fiqi),
         };
         column![subs, corpo].spacing(12).into()
     }
@@ -584,7 +641,8 @@ impl Qualidade {
         let nome = |c: Option<i64>| c.map_or_else(|| "nenhuma".to_string(), |id| self.nome_checklist(id));
         let checklists =
             text(format!("CheckList Criticidade: {} · CheckList Setup: {}", nome(d.checklist_criticidade), nome(d.checklist_setup))).fonte(Tipo::Comum, 13);
-        let mut col = column![topo, itens, volume, checklists].spacing(6);
+        let fiqi = text(format!("FIQI: {}", d.fiqi.map_or_else(|| "nenhuma".to_string(), |id| self.nome_fiqi(id)))).fonte(Tipo::Comum, 13);
+        let mut col = column![topo, itens, volume, checklists, fiqi].spacing(6);
         if !d.atencoes.is_empty() {
             col = col.push(column![text("Atenções").fonte_negrito(Tipo::Pequeno, 12), text(d.atencoes.as_str()).fonte(Tipo::Comum, 13)].spacing(2));
         }
@@ -701,6 +759,7 @@ impl Qualidade {
             ]
             .spacing(10),
             campo("2 · CheckList Setup", self.seletor_checklist(f.checklist_setup, Msg::ChecklistSetup)),
+            campo("FIQI - Ficha Inspeção Qualidade Individual", self.seletor_fiqi(f.fiqi)),
             campo("3 · Tipo de volume", volume.into()),
             campo(
                 "4 · Quantidade por volume",
@@ -729,16 +788,6 @@ impl Qualidade {
 
         column![titulo, row![col_itens, dados].spacing(24).height(Fill)].spacing(12).into()
     }
-}
-
-/// Subtela "FIQI - Ficha Inspeção Qualidade Individual" (conteúdo a definir).
-fn view_fiqi<'a>() -> Element<'a, Msg> {
-    column![
-        text("FIQI - Ficha Inspeção Qualidade Individual").fonte_negrito(Tipo::Titulos, 15),
-        container(text("Em construção.").fonte(Tipo::Subtitulos, 14).style(text::secondary)).center_x(Fill).padding(30),
-    ]
-    .spacing(8)
-    .into()
 }
 
 #[cfg(test)]

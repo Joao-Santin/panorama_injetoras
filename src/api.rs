@@ -94,12 +94,33 @@ impl Servidor {
         Ok(Some(serde_json::from_str(&texto).with_context(|| format!("Resposta inválida do servidor em {caminho}"))?))
     }
 
+    /// POST de um arquivo: o corpo são os bytes dele, com o tipo em `Content-Type`.
+    /// Com mais tempo que o normal: o arquivo pode ser grande.
+    pub fn enviar_arquivo(&self, caminho: &str, tipo: &str, bytes: Vec<u8>) -> Result<serde_json::Value> {
+        let http = cliente_http(Some(Duration::from_secs(600)))?;
+        let req = http.post(format!("{}{caminho}", self.raiz)).header(reqwest::header::CONTENT_TYPE, tipo).body(bytes);
+        let resp = self.conferir(Method::POST, caminho, req)?;
+        resp.json().with_context(|| format!("Resposta inválida do servidor em {caminho}"))
+    }
+
+    /// GET de um arquivo: os bytes como vieram.
+    pub fn baixar(&self, caminho: &str) -> Result<Vec<u8>> {
+        let http = cliente_http(Some(Duration::from_secs(600)))?;
+        let resp = self.conferir(Method::GET, caminho, http.get(format!("{}{caminho}", self.raiz)))?;
+        Ok(resp.bytes().with_context(|| format!("Resposta incompleta do servidor em {caminho}"))?.to_vec())
+    }
+
     fn requisitar<C: Serialize>(&self, metodo: Method, caminho: &str, corpo: Option<&C>) -> Result<reqwest::blocking::Response> {
         let url = format!("{}{caminho}", self.raiz);
         let mut req = self.http.request(metodo.clone(), &url);
         if let Some(c) = corpo {
             req = req.json(c);
         }
+        self.conferir(metodo, caminho, req)
+    }
+
+    /// Envia o pedido e transforma resposta de erro em [`ErroHttp`].
+    fn conferir(&self, metodo: Method, caminho: &str, req: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
         let resp = req
             .send()
             .with_context(|| format!("Não consegui conectar ao servidor em {}. Ele está rodando?", self.raiz))?;
