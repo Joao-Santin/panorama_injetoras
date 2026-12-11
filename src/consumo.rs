@@ -142,6 +142,9 @@ pub struct ConsumoPeriodo {
     pub separado: HashMap<i64, f64>,
     /// Pelo código do item de produção, já somando as cópias (ver `consumo_por_periodo`).
     pub juntado: HashMap<i64, f64>,
+    /// O `juntado` dividido pelo código de onde veio cada quantidade (o pai ou a cópia): as
+    /// partes do item de produção e das cópias dele somam exatamente o `juntado`.
+    pub partes: HashMap<i64, f64>,
 }
 
 impl ConsumoPeriodo {
@@ -149,6 +152,11 @@ impl ConsumoPeriodo {
     pub fn de(&self, codigo: i64, juntar: bool) -> f64 {
         let mapa = if juntar { &self.juntado } else { &self.separado };
         mapa.get(&codigo).copied().unwrap_or(0.0)
+    }
+
+    /// Quanto do consumo juntado veio deste código, seja ele o pai ou uma cópia.
+    pub fn parte(&self, codigo: i64) -> f64 {
+        self.partes.get(&codigo).copied().unwrap_or(0.0)
     }
 }
 
@@ -181,10 +189,11 @@ pub fn consumo_por_periodo(
     let mut diretas: Vec<(i64, f64)> = vendas_diretas(vendas, periodo, base).into_iter().collect();
     diretas.sort_by_key(|(c, _)| *c); // ordem fixa: a soma sai sempre igual
     let explodir = |juntar: bool| {
-        let mut e = Explosao { composicoes: composicoes.unwrap_or(&vazio), copia_de: &copia_de, juntar, total: HashMap::new() };
+        let mut e = Explosao { composicoes: composicoes.unwrap_or(&vazio), copia_de: &copia_de, juntar, total: HashMap::new(), partes: HashMap::new() };
         // Juntando, a venda das cópias soma na do pai antes de explodir.
         let mut vendas: Vec<(i64, f64)> = Vec::new();
         for &(cod, qtd) in &diretas {
+            e.somar(cod, qtd);
             let cod = e.no(cod);
             match vendas.iter_mut().find(|(c, _)| *c == cod) {
                 Some((_, q)) => *q += qtd,
@@ -192,11 +201,13 @@ pub fn consumo_por_periodo(
             }
         }
         for (cod, qtd) in vendas {
-            e.abrir(cod, qtd, true, &mut vec![cod]);
+            e.abrir(cod, qtd, &mut vec![cod]);
         }
-        e.total
+        (e.total, e.partes)
     };
-    ConsumoPeriodo { separado: explodir(false), juntado: explodir(true) }
+    let (separado, _) = explodir(false);
+    let (juntado, partes) = explodir(true);
+    ConsumoPeriodo { separado, juntado, partes }
 }
 
 struct Explosao<'a> {
@@ -206,6 +217,8 @@ struct Explosao<'a> {
     /// Cada cópia vira o item de produção dela (o pai).
     juntar: bool,
     total: HashMap<i64, f64>,
+    /// O mesmo total, pelo código original (antes de a cópia virar o pai).
+    partes: HashMap<i64, f64>,
 }
 
 impl Explosao<'_> {
@@ -226,21 +239,28 @@ impl Explosao<'_> {
         self.copia_de.get(&cod).copied().unwrap_or(cod)
     }
 
-    /// Soma `qtd` de `cod` (se `contar`) e abre a composição dele. `caminho` evita laço em
+    /// Soma `qtd` do código original `cod` onde ele conta (ver `no`).
+    fn somar(&mut self, cod: i64, qtd: f64) {
+        *self.total.entry(self.no(cod)).or_insert(0.0) += qtd;
+        *self.partes.entry(cod).or_insert(0.0) += qtd;
+    }
+
+    /// Abre a composição de `qtd` de `cod`, somando cada item dela. `caminho` evita laço em
     /// cadastro circular.
-    fn abrir(&mut self, cod: i64, qtd: f64, contar: bool, caminho: &mut Vec<i64>) {
-        if contar {
-            *self.total.entry(cod).or_insert(0.0) += qtd;
-        }
-        let itens: Vec<(i64, f64)> = self.itens(cod).iter().map(|i| (self.no(i.cod_insumo), i.qtd_para(qtd))).collect();
-        for (filho, q) in itens {
+    fn abrir(&mut self, cod: i64, qtd: f64, caminho: &mut Vec<i64>) {
+        let itens: Vec<(i64, f64)> = self.itens(cod).iter().map(|i| (i.cod_insumo, i.qtd_para(qtd))).collect();
+        for (insumo, q) in itens {
+            let filho = self.no(insumo);
             if caminho.contains(&filho) || q == 0.0 {
                 continue;
             }
             // Separado: a cópia que leva o próprio pai (ou outra cópia dele) não soma nele.
             let mesma_familia = self.copia_de.contains_key(&cod) && self.pai(filho) == self.pai(cod);
+            if !mesma_familia {
+                self.somar(insumo, q);
+            }
             caminho.push(filho);
-            self.abrir(filho, q, !mesma_familia, caminho);
+            self.abrir(filho, q, caminho);
             caminho.pop();
         }
     }
@@ -380,6 +400,7 @@ mod testes {
         let vendas = [venda(1, 3, &[(BOMBA, 960.0), (KIT, 1170.0), (FORA, 180.0), (FILTRO, 5.0)])];
         let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);
         assert_eq!(c.de(BOMBA, true), 960.0 + 1170.0 + 180.0);
+        assert_eq!((c.parte(BOMBA), c.parte(KIT), c.parte(FORA)), (960.0, 1170.0, 180.0), "o que cada local vendeu");
         assert_eq!(c.de(BICO, true), 2.0 * 2310.0 + 5.0, "2 por bomba do total juntado + filtro");
         assert_eq!(c.de(MANGUEIRA, true), 0.0, "a explosão parte da composição do pai");
         assert_eq!(c.de(CORPO, true), 0.0);
@@ -387,6 +408,20 @@ mod testes {
         // e o bico conta a bomba de dentro do kit.
         assert_eq!((c.de(BOMBA, false), c.de(KIT, false), c.de(MANGUEIRA, false), c.de(CORPO, false)), (960.0, 1170.0, 1170.0, 180.0));
         assert_eq!(c.de(BICO, false), 2.0 * (960.0 + 1170.0) + 5.0);
+    }
+
+    #[test]
+    fn partes_contam_a_copia_usada_na_composicao_e_fecham_com_o_total() {
+        // A bomba leva o bico do almoxarifado; o filtro leva o de produção.
+        const BICO_ALMOX: i64 = 9000001;
+        let comp = composicoes(&[(BOMBA, &[(BICO_ALMOX, 2.0, 0.0)]), (FILTRO, &[(BICO, 1.0, 0.0)])]);
+        let mut locais = Locais::default();
+        locais.outros.insert(BICO, vec![crate::locais::Local { nome: "Almoxarifado".into(), codigo: BICO_ALMOX, codigo_proprio: String::new(), estoque: 0.0 }]);
+        locais.copias.insert(BICO_ALMOX);
+        let vendas = [venda(1, 3, &[(BOMBA, 10.0), (FILTRO, 3.0), (BICO, 4.0)])];
+        let c = consumo_por_periodo(&vendas, Some(&comp), &locais, Periodo { de: d(1), ate: d(30) }, BaseData::Entrega);
+        assert_eq!((c.parte(BICO), c.parte(BICO_ALMOX)), (7.0, 20.0));
+        assert_eq!(c.de(BICO, true), 27.0);
     }
 
     #[test]

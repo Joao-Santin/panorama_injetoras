@@ -37,7 +37,7 @@ use crate::{
     fontes::{self, ComFonte, Tipo},
     historico::{self, ClienteAtivo, Registro},
     janelas::{self, Area, Janela, Retangulo},
-    locais::{self, Locais},
+    locais::{self, Local, Locais},
     modelo::{ItemComposicao, ItemOp, ItemVenda, Op, Produto},
     notificacoes::{self, Aviso, EstadoSync},
     parcial::{self, Campos, Confirmacao, Grupo, Lancamento},
@@ -889,6 +889,8 @@ pub struct App {
     simulacoes: Vec<Simulacao>,
     /// Necessidades em uso (geral ou do grupo) somadas às simulações. É o que a tabela mostra.
     simulado: Simulado,
+    /// Com os locais juntados na aba Necessidades, a parte de cada local (pelo código dele).
+    partes_nec: HashMap<i64, Necessidade>,
     busca_sim: String,
     /// Item escolhido na busca; digitar de novo desfaz a escolha.
     sim_item: Option<i64>,
@@ -1186,6 +1188,7 @@ impl App {
             modo_simulacoes: false,
             simulacoes: Vec::new(),
             simulado: Simulado::default(),
+            partes_nec: HashMap::new(),
             busca_sim: String::new(),
             sim_item: None,
             qtd_sim: String::new(),
@@ -2894,13 +2897,14 @@ impl App {
     fn recalcular_simulacoes(&mut self) {
         self.produzido_parcial =
             self.analise.as_ref().map(|a| parcial::produzidos(&a.ops, &self.lancamentos)).unwrap_or_default();
+        let mut partes = HashMap::new();
         self.simulado = match &self.analise {
             Some(a) => {
                 let mut s = simulacao::calcular(a, &self.res_necessidades(a).necessidades, &self.simulacoes);
                 // Sempre de todas as OPs abertas, mesmo com grupo: o material já saiu do estoque físico.
                 parcial::aplicar(&mut s.linhas, &parcial::consumos(&a.ops, &self.lancamentos));
                 if self.juntar_locais_nec {
-                    locais::juntar_necessidades(&mut s.linhas, &self.locais, &a.produtos, |p| {
+                    partes = locais::juntar_necessidades(&mut s.linhas, &self.locais, &a.produtos, |p| {
                         a.categoria_de(p.cod_categoria).to_string()
                     });
                 }
@@ -2908,10 +2912,14 @@ impl App {
                 for n in &mut s.linhas {
                     n.venda_periodo = self.venda_periodo_nec.de(n.cod_insumo, self.juntar_locais_nec);
                 }
+                for (codigo, n) in &mut partes {
+                    n.venda_periodo = self.venda_periodo_nec.parte(*codigo);
+                }
                 s
             }
             None => Simulado::default(),
         };
+        self.partes_nec = partes;
     }
 
     /// Resultado usado na aba Necessidades: do grupo, se houver, senão o geral.
@@ -3868,7 +3876,7 @@ impl App {
         .spacing(14)
         .align_y(Center);
         let sel = self.material_sel;
-        let locais_nec = self.juntar_locais_nec.then_some(&self.locais);
+        let locais_nec = self.juntar_locais_nec.then_some(LocaisNec { locais: &self.locais, partes: &self.partes_nec });
         // O cabeçalho é uma tabela à parte, fora da rolagem, para não descer com a lista. As colunas
         // são todas proporcionais: com a mesma largura disponível, as duas tabelas ficam alinhadas.
         // O espaçamento das células fica dentro delas (`pintar`), para a cor preencher a coluna.
@@ -5555,7 +5563,24 @@ impl<'a> CtxProd<'a> {
     }
 
     fn produzido(self, p: &Produto) -> f64 {
-        self.somar(p, |c| self.produzido.get(&c).copied().unwrap_or(0.0))
+        self.somar(p, |c| self.produzido_de(c))
+    }
+
+    /// Produzido só deste código, sem as cópias.
+    fn produzido_de(self, codigo: i64) -> f64 {
+        self.produzido.get(&codigo).copied().unwrap_or(0.0)
+    }
+
+    /// Célula com a quantidade aberta por local (ver `celula_locais`). `parte` recebe o
+    /// código e o estoque de cada local e dá a quantidade dele.
+    fn celula(
+        self,
+        p: &Produto,
+        parte: impl Fn(i64, f64) -> f64,
+        total: f64,
+        mostrar: impl Fn(f64) -> iced::widget::Text<'a>,
+    ) -> Element<'a, Message> {
+        celula_locais(self.locais, p.codigo, parte(p.codigo, p.estoque), |l| parte(l.codigo, l.estoque), total, mostrar)
     }
 
     fn programado(self, p: &Produto) -> f64 {
@@ -5630,10 +5655,10 @@ fn coluna_produto<'a>(
     titulo: Element<'a, Message>,
 ) -> table::Column<'a, 'a, &'a Produto, Message> {
     let CtxProd { a, locais, cfg, .. } = ctx;
+    // Com os locais juntados, as colunas abertas por local precisam de mais espaço.
+    let peso = if locais.is_some() { 3 } else { 2 };
     let cor = cfg.cor_de(c);
     type P<'x> = &'x Produto;
-    let produzido_de = move |p: P<'a>| ctx.produzido(p);
-    let estoque_de = move |p: P<'a>| ctx.estoque(p);
     match c {
         ColunaProd::Personalizada(_) => {
             let def = cfg.personalizada(c);
@@ -5654,44 +5679,33 @@ fn coluna_produto<'a>(
             Some(_) => cel("Não").style(text::secondary),
         }),
         ColunaProd::Unidade => col_cor(cor, titulo, 1, |p: P<'a>| cel(p.unidade.as_str())),
-        ColunaProd::Estoque => {
-            let peso = if locais.is_some() { 3 } else { 2 };
-            col_num_cor(cor, titulo, peso, move |p: P<'a>| celula_estoque_locais(locais, p.codigo, p.estoque, estoque_de(p)))
-        }
-        ColunaProd::ProduzidoParcial => col_num_cor(cor, titulo, 2, move |p: P<'a>| match produzido_de(p) {
-            v if v > 0.0 => cel(fmt::qtd(v)),
-            _ => cel("—").style(text::secondary),
+        ColunaProd::Estoque => col_num_cor(cor, titulo, peso, move |p: P<'a>| ctx.celula(p, |_, estoque| estoque, ctx.estoque(p), celula_estoque)),
+        ColunaProd::ProduzidoParcial => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.produzido(p) {
+            v if v > 0.0 => ctx.celula(p, |c, _| ctx.produzido_de(c), v, celula_qtd),
+            _ => sem_valor(),
         }),
-        ColunaProd::ProgProd => col_num_cor(cor, titulo, 2, move |p: P<'a>| match ctx.programado(p) {
-            v if v != 0.0 => cel(fmt::qtd(v)),
-            _ => cel("—").style(text::secondary),
+        ColunaProd::ProgProd => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.programado(p) {
+            v if v != 0.0 => ctx.celula(p, |c, _| a.programado_de(c), v, celula_qtd),
+            _ => sem_valor(),
         }),
-        ColunaProd::AProduzir => col_num_cor(cor, titulo, 2, move |p: P<'a>| {
-            let (prog, feito) = (ctx.programado(p), produzido_de(p));
+        ColunaProd::AProduzir => col_num_cor(cor, titulo, peso, move |p: P<'a>| {
+            let (prog, feito) = (ctx.programado(p), ctx.produzido(p));
             if prog == 0.0 && feito == 0.0 {
-                return cel("—").style(text::secondary);
+                return sem_valor();
             }
             // Negativo = produziu mais do que as OPs pedem.
-            let falta = prog - feito;
-            cel(fmt::qtd(falta)).style(if falta < 0.0 { text::danger } else { sem_cor })
+            ctx.celula(p, |c, _| a.programado_de(c) - ctx.produzido_de(c), prog - feito, celula_qtd)
         }),
-        ColunaProd::Vendas => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.vendas {
-            None => cel("—").style(text::secondary),
-            Some(_) => match ctx.vendas(p) {
-                v if v != 0.0 => cel(fmt::qtd(v)),
-                _ => cel("—").style(text::secondary),
-            },
+        ColunaProd::Vendas => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.vendas(p) {
+            v if v != 0.0 => ctx.celula(p, |c, _| a.total_vendas(c), v, celula_qtd),
+            _ => sem_valor(),
         }),
-        ColunaProd::VendaPeriodo => col_num_cor(cor, titulo, 2, move |p: P<'a>| match a.vendas_concluidas {
-            None => cel("—").style(text::secondary),
-            Some(_) => match ctx.venda_periodo(p) {
-                v if v != 0.0 => cel(fmt::qtd(v)),
-                _ => cel("—").style(text::secondary),
-            },
+        ColunaProd::VendaPeriodo => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.venda_periodo(p) {
+            v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_periodo.parte(c), v, celula_qtd),
+            _ => sem_valor(),
         }),
-        ColunaProd::EstoqueReal => col_num_cor(cor, titulo, 2, move |p: P<'a>| {
-            let real = estoque_de(p) + produzido_de(p);
-            cel(fmt::qtd(real)).style(if real < 0.0 { text::danger } else { sem_cor })
+        ColunaProd::EstoqueReal => col_num_cor(cor, titulo, peso, move |p: P<'a>| {
+            ctx.celula(p, |c, estoque| estoque + ctx.produzido_de(c), ctx.estoque(p) + ctx.produzido(p), celula_qtd)
         }),
         ColunaProd::EstoqueMinimo => col_num_cor(cor, titulo, 2, |p: P<'a>| cel(fmt::qtd(p.estoque_minimo))),
         ColunaProd::PesoLiquido => col_num_cor(cor, titulo, 2, |p: P<'a>| cel(fmt::num(p.peso_liquido, 4))),
@@ -6036,33 +6050,78 @@ fn celula_saldo<'a>(saldo: f64) -> iced::widget::Text<'a> {
     cel(fmt::qtd(saldo)).style(e)
 }
 
-/// Estoque do item. Com os locais juntados e o item tendo cópias, mostra cada local
+/// Quantidade, em vermelho se for negativa.
+fn celula_qtd<'a>(v: f64) -> iced::widget::Text<'a> {
+    cel(fmt::qtd(v)).style(if v < 0.0 { text::danger } else { sem_cor })
+}
+
+/// Como `celula_qtd`, sempre com as 3 casas do estoque.
+fn celula_estoque<'a>(v: f64) -> iced::widget::Text<'a> {
+    cel(fmt::estoque(v)).style(if v < 0.0 { text::danger } else { sem_cor })
+}
+
+/// Célula de quem não tem nada na coluna.
+fn sem_valor<'a>() -> Element<'a, Message> {
+    cel("—").style(text::secondary).into()
+}
+
+/// Quantidade do item. Com os locais juntados e o item tendo cópias, mostra cada local
 /// (com o código próprio da cópia) e o total: "Produção: 114", "Almoxarifado (5100633): 3.000",
-/// "Total: 3.114".
-fn celula_estoque_locais<'a>(locais: Option<&'a Locais>, codigo: i64, producao: f64, total: f64) -> Element<'a, Message> {
-    let valor = |v: f64| cel(fmt::estoque(v)).style(if v < 0.0 { text::danger } else { sem_cor });
+/// "Total: 3.114". `do_local` dá a quantidade de cada cópia e `mostrar` escreve o número.
+fn celula_locais<'a>(
+    locais: Option<&'a Locais>,
+    codigo: i64,
+    producao: f64,
+    do_local: impl Fn(&Local) -> f64,
+    total: f64,
+    mostrar: impl Fn(f64) -> iced::widget::Text<'a>,
+) -> Element<'a, Message> {
     let Some(outros) = locais.and_then(|l| l.outros.get(&codigo)) else {
-        return valor(total).into();
+        return mostrar(total).into();
     };
-    let linha = |nome: &str, v: f64| row![cel(format!("{nome}:")).style(text::secondary), valor(v)].spacing(4);
+    let linha = |nome: &str, v: f64| row![cel(format!("{nome}:")).style(text::secondary), mostrar(v)].spacing(4);
     let mut col = column![linha(locais::PRODUCAO, producao)].align_x(Right);
     for l in outros {
         let nome = if l.codigo_proprio.is_empty() { l.nome.clone() } else { format!("{} ({})", l.nome, l.codigo_proprio) };
-        col = col.push(linha(&nome, l.estoque));
+        col = col.push(linha(&nome, do_local(l)));
     }
-    col.push(row![cel("Total:").font(fontes::negrito(Tipo::CelulaTabela)), valor(total).font(fontes::negrito(Tipo::CelulaTabela))].spacing(4)).into()
+    col.push(row![cel("Total:").font(fontes::negrito(Tipo::CelulaTabela)), mostrar(total).font(fontes::negrito(Tipo::CelulaTabela))].spacing(4)).into()
+}
+
+/// Locais juntados na aba Necessidades, com a parte de cada um (pelo código dele).
+#[derive(Clone, Copy)]
+struct LocaisNec<'a> {
+    locais: &'a Locais,
+    partes: &'a HashMap<i64, Necessidade>,
+}
+
+/// Valor da coluna aberto por local (ver `celula_locais`). Só para as colunas em que a linha
+/// é a soma dos locais: não serve para a falta, pois a sobra de um local cobre a de outro.
+fn celula_nec_locais<'a>(
+    c: ColunaNec,
+    locais: Option<LocaisNec<'a>>,
+    n: &Necessidade,
+    mostrar: impl Fn(f64) -> iced::widget::Text<'a>,
+) -> Element<'a, Message> {
+    let parte = |codigo: i64| {
+        locais.and_then(|l| l.partes.get(&codigo)).and_then(|p| valor_necessidade(c, p)).unwrap_or(0.0)
+    };
+    let total = valor_necessidade(c, n).unwrap_or(0.0);
+    celula_locais(locais.map(|l| l.locais), n.cod_insumo, parte(n.cod_insumo), |l| parte(l.codigo), total, mostrar)
 }
 
 /// Monta uma coluna da tabela de Necessidades.
 fn coluna_necessidade<'a>(
     c: ColunaNec,
     sel: Option<i64>,
-    locais: Option<&'a Locais>,
+    locais: Option<LocaisNec<'a>>,
     cfg: &'a ConfigColunas<ColunaNec>,
     cabecalho: Element<'a, Message>,
 ) -> table::Column<'a, 'a, &'a Necessidade, Message> {
     let cor = cfg.cor_de(c);
     type N<'x> = &'x Necessidade;
+    // Com os locais juntados, as colunas abertas por local precisam de mais espaço.
+    let peso = if locais.is_some() { 3 } else { 2 };
     match c {
         ColunaNec::Personalizada(_) => {
             let def = cfg.personalizada(c);
@@ -6078,30 +6137,20 @@ fn coluna_necessidade<'a>(
         ColunaNec::CodigoProprio => col_cor(cor, cabecalho, 2, |n: N<'a>| cel(n.codigo_proprio.as_str())),
         ColunaNec::Categoria => col_cor(cor, cabecalho, 2, |n: N<'a>| cel(n.categoria.as_str())),
         ColunaNec::Unidade => col_cor(cor, cabecalho, 1, |n: N<'a>| cel(n.unidade.as_str())),
-        ColunaNec::Necessidade => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::qtd(n.necessidade))),
+        ColunaNec::Necessidade | ColunaNec::EstoqueFisicoReal => {
+            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, celula_qtd))
+        }
         // Com os locais juntados, `n.estoque` já é o total de todos os locais.
-        ColunaNec::Estoque => col_num_cor(cor, cabecalho, if locais.is_some() { 3 } else { 2 }, move |n: N<'a>| {
-            let fora = locais.map_or(0.0, |l| l.estoque_fora(n.cod_insumo));
-            celula_estoque_locais(locais, n.cod_insumo, n.estoque - fora, n.estoque)
-        }),
-        ColunaNec::ConsumoParcial => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
-            if n.consumo_parcial > 0.0 { cel(fmt::qtd(n.consumo_parcial)) } else { cel("—").style(text::secondary) }
-        }),
-        ColunaNec::VendaPeriodo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
-            if n.venda_periodo != 0.0 { cel(fmt::qtd(n.venda_periodo)) } else { cel("—").style(text::secondary) }
-        }),
-        ColunaNec::EstoqueFisicoReal => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
-            let real = n.estoque_fisico_real();
-            cel(fmt::qtd(real)).style(if real < 0.0 { text::danger } else { sem_cor })
-        }),
+        ColunaNec::Estoque => col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, celula_estoque)),
+        ColunaNec::ConsumoParcial | ColunaNec::VendaPeriodo | ColunaNec::NecessidadeSimulacao => {
+            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| match valor_necessidade(c, n) {
+                Some(v) if v != 0.0 => celula_nec_locais(c, locais, n, celula_qtd),
+                _ => sem_valor(),
+            })
+        }
         ColunaNec::EstoqueMinimo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::qtd(n.estoque_minimo))),
-        ColunaNec::Saldo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| celula_saldo(n.saldo())),
-        ColunaNec::NecessidadeSimulacao => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
-            if n.simulada > 0.0 { cel(fmt::qtd(n.simulada)) } else { cel("—").style(text::secondary) }
-        }),
-        ColunaNec::SaldoAposSimulacao => col_num_cor(cor, cabecalho, 2, |n: N<'a>| celula_saldo(n.saldo_apos_simulacao())),
-        ColunaNec::SaldoAposOpsESimulacao => {
-            col_num_cor(cor, cabecalho, 2, |n: N<'a>| celula_saldo(n.saldo_apos_ops_e_simulacao()))
+        ColunaNec::Saldo | ColunaNec::SaldoAposSimulacao | ColunaNec::SaldoAposOpsESimulacao => {
+            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, celula_saldo))
         }
         ColunaNec::Falta => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
             let e: EstiloTexto = if n.falta() > 0.0 { text::danger } else { text::secondary };
@@ -6109,7 +6158,9 @@ fn coluna_necessidade<'a>(
         }),
         ColunaNec::ComprarComMinimo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::qtd(n.comprar_com_minimo()))),
         ColunaNec::CustoUnit => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::moeda(n.custo_unit))),
-        ColunaNec::CustoNecessidade => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::moeda(n.custo_necessidade()))),
+        ColunaNec::CustoNecessidade => {
+            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, |v| cel(fmt::moeda(v))))
+        }
         ColunaNec::CustoFalta => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::moeda(n.custo_falta()))),
         ColunaNec::ControlaEstoque => {
             col_cor(cor, cabecalho, 1, |n: N<'a>| cel(if n.controla_estoque { "Sim" } else { "Não" }))

@@ -135,15 +135,21 @@ impl Locais {
 /// necessidade, simulação, consumo parcial e OPs, e o estoque de todos os locais.
 /// Se só a cópia é usada nas OPs, a linha passa a ser a do item de produção.
 /// `categoria` dá o nome da categoria de um produto.
+///
+/// Devolve a parte de cada local, pelo código dele (o item de produção e cada cópia), só das
+/// linhas com cópias. As partes usam o custo do item de produção, para somarem o valor da linha.
 pub fn juntar_necessidades(
     linhas: &mut Vec<Necessidade>,
     l: &Locais,
     produtos: &HashMap<i64, Produto>,
     categoria: impl Fn(&Produto) -> String,
-) {
+) -> HashMap<i64, Necessidade> {
     if l.outros.is_empty() {
-        return;
+        return HashMap::new();
     }
+    // (necessidade, simulada, consumo parcial) de cada código antes de juntar.
+    let antes: HashMap<i64, (f64, f64, f64)> =
+        linhas.iter().map(|n| (n.cod_insumo, (n.necessidade, n.simulada, n.consumo_parcial))).collect();
     let copia_de: HashMap<i64, i64> =
         l.outros.iter().flat_map(|(alvo, v)| v.iter().map(move |x| (x.codigo, *alvo))).collect();
     let (copias, resto): (Vec<_>, Vec<_>) = std::mem::take(linhas).into_iter().partition(|n| copia_de.contains_key(&n.cod_insumo));
@@ -176,9 +182,17 @@ pub fn juntar_necessidades(
             ..c
         });
     }
+    let mut partes = HashMap::new();
     for n in linhas.iter_mut() {
+        let Some(outros) = l.outros.get(&n.cod_insumo) else { continue };
+        let locais = std::iter::once((n.cod_insumo, n.estoque)).chain(outros.iter().map(|x| (x.codigo, x.estoque)));
+        for (codigo, estoque) in locais {
+            let (necessidade, simulada, consumo_parcial) = antes.get(&codigo).copied().unwrap_or_default();
+            partes.insert(codigo, Necessidade { cod_insumo: codigo, necessidade, simulada, consumo_parcial, estoque, ..n.clone() });
+        }
         n.estoque += l.estoque_fora(n.cod_insumo);
     }
+    partes
 }
 
 #[cfg(test)]
@@ -298,7 +312,11 @@ mod testes {
 
         // Os dois nas OPs: soma as necessidades e as OPs.
         let mut linhas = vec![necessidade(&produtos[&25], 500.0, 1), necessidade(&produtos[&26], 300.0, 2)];
-        juntar_necessidades(&mut linhas, &l, &produtos, |_| String::new());
+        let partes = juntar_necessidades(&mut linhas, &l, &produtos, |_| String::new());
+        // A parte de cada local soma a linha, inclusive no saldo.
+        assert_eq!((partes[&25].necessidade, partes[&25].estoque, partes[&25].saldo()), (500.0, 100.0, -400.0));
+        assert_eq!((partes[&26].necessidade, partes[&26].estoque, partes[&26].saldo()), (300.0, 900.0, 600.0));
+        assert_eq!(linhas[0].saldo(), 200.0);
         assert_eq!(linhas.len(), 1);
         assert_eq!((linhas[0].necessidade, linhas[0].estoque, linhas[0].ops.len()), (800.0, 1000.0, 2));
     }
