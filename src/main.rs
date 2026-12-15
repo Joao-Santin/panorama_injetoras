@@ -21,6 +21,7 @@
 //! O `.env` é procurado na pasta atual e nas acima dela; se não achar, na pasta
 //! do executável e nas acima. Variáveis já definidas no sistema têm prioridade.
 
+mod agregado;
 mod api;
 mod area_trabalho;
 mod calculo;

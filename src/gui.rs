@@ -20,6 +20,7 @@ use iced::{
 };
 
 use crate::{
+    agregado,
     api::{self, Servidor},
     area_trabalho::{AreaDeTrabalho, JanelaVista},
     calculo::{self, Alerta, Necessidade, Resultado},
@@ -887,6 +888,8 @@ pub struct App {
     venda_periodo_prod: ConsumoPeriodo,
     /// Pedidos de venda em orçamento abertos nas composições (coluna Venda Composição).
     venda_composicao: ConsumoPeriodo,
+    /// Item → produtos em estoque que o levam na composição (coluna Estoque Agregado).
+    agregado: HashMap<i64, Vec<agregado::Parcela>>,
     calendario: Option<CalendarioAberto>,
     perfis_nec: PainelPerfis,
     perfis_prod: PainelPerfis,
@@ -1189,6 +1192,7 @@ impl App {
             venda_periodo_nec: ConsumoPeriodo::default(),
             venda_periodo_prod: ConsumoPeriodo::default(),
             venda_composicao: ConsumoPeriodo::default(),
+            agregado: HashMap::new(),
             calendario: None,
             perfis_nec: PainelPerfis::default(),
             perfis_prod: PainelPerfis::default(),
@@ -1354,6 +1358,11 @@ impl App {
                     }),
                     None => ConsumoPeriodo::default(),
                 };
+                self.agregado = self
+                    .analise
+                    .as_ref()
+                    .map(|a| agregado::calcular(&a.produtos, a.composicoes.as_ref(), &self.locais))
+                    .unwrap_or_default();
                 self.grafico_vendas.recalcular(self.analise.as_ref(), &self.locais);
                 self.recalcular_grupo();
                 // OP que ficou selecionada da última vez: busca o realizado dela.
@@ -5091,6 +5100,7 @@ impl App {
             produzido: &self.produzido_parcial,
             venda_periodo: &self.venda_periodo_prod,
             venda_composicao: &self.venda_composicao,
+            agregado: &self.agregado,
             locais: self.locais_juntados(),
             cfg: &self.config_prod,
         };
@@ -5584,6 +5594,8 @@ struct CtxProd<'a> {
     venda_periodo: &'a ConsumoPeriodo,
     /// Pedidos de venda em orçamento abertos nas composições.
     venda_composicao: &'a ConsumoPeriodo,
+    /// Item → produtos em estoque que o levam na composição.
+    agregado: &'a HashMap<i64, Vec<agregado::Parcela>>,
     /// `Some` com os locais juntados.
     locais: Option<&'a Locais>,
     cfg: &'a ConfigColunas<ColunaProd>,
@@ -5638,6 +5650,27 @@ impl<'a> CtxProd<'a> {
         self.venda_composicao.de(p.codigo, self.locais.is_some())
     }
 
+    /// Produtos em estoque que levam o item, em ordem de código. Com os locais juntados,
+    /// soma o que leva o item ou qualquer cópia dele; o estoque das próprias cópias fica
+    /// de fora, pois já está na coluna Estoque.
+    fn parcelas_agregado(self, p: &Produto) -> Vec<agregado::Parcela> {
+        let Some(l) = self.locais else { return self.agregado.get(&p.codigo).cloned().unwrap_or_default() };
+        let familia: Vec<i64> = l.codigos(p).collect();
+        let mut lista: Vec<agregado::Parcela> = Vec::new();
+        for x in familia.iter().filter_map(|c| self.agregado.get(c)).flatten().filter(|x| !familia.contains(&x.de)) {
+            match lista.iter_mut().find(|y| y.de == x.de) {
+                Some(y) => y.por_unidade += x.por_unidade,
+                None => lista.push(x.clone()),
+            }
+        }
+        lista.sort_by_key(|x| x.de);
+        lista
+    }
+
+    fn estoque_agregado(self, p: &Produto) -> f64 {
+        self.parcelas_agregado(p).iter().map(agregado::Parcela::total).sum()
+    }
+
     /// Com os locais juntados, o estoque é a soma de todos os locais.
     fn estoque(self, p: &Produto) -> f64 {
         self.locais.map_or(p.estoque, |l| l.total(p))
@@ -5657,6 +5690,7 @@ impl<'a> CtxProd<'a> {
             ColunaProd::Vendas => self.vendas(p),
             ColunaProd::VendaPeriodo => self.venda_periodo(p),
             ColunaProd::VendaComposicao => self.venda_composicao(p),
+            ColunaProd::EstoqueAgregado => self.estoque_agregado(p),
             ColunaProd::EstoqueReal => self.estoque(p) + self.produzido(p),
             ColunaProd::Codigo
             | ColunaProd::CodigoProprio
@@ -5747,6 +5781,9 @@ fn coluna_produto<'a>(
             v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_periodo.parte(c), v, celula_qtd),
             _ => sem_valor(),
         }),
+        ColunaProd::EstoqueAgregado => {
+            col_num_cor(cor, titulo, 4, move |p: P<'a>| celula_agregado(&ctx.parcelas_agregado(p)))
+        }
         ColunaProd::VendaComposicao => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.venda_composicao(p) {
             v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_composicao.parte(c), v, celula_qtd),
             _ => sem_valor(),
@@ -6133,6 +6170,28 @@ fn celula_locais<'a>(
         col = col.push(linha(&nome, do_local(l)));
     }
     col.push(row![cel("Total:").font(fontes::negrito(Tipo::CelulaTabela)), mostrar(total).font(fontes::negrito(Tipo::CelulaTabela))].spacing(4)).into()
+}
+
+/// Estoque Agregado aberto: uma linha por produto que leva o item ("2100088: 2.043 × 2 =
+/// 4.086") e o total no fim.
+fn celula_agregado<'a>(parcelas: &[agregado::Parcela]) -> Element<'a, Message> {
+    if parcelas.is_empty() {
+        return sem_valor();
+    }
+    let mut col = column![].align_x(Right);
+    for x in parcelas {
+        col = col.push(
+            row![
+                cel(format!("{}:", x.de)).style(text::secondary),
+                cel(format!("{} × {} =", fmt::qtd(x.estoque), fmt::qtd(x.por_unidade))).style(text::secondary),
+                celula_qtd(x.total()),
+            ]
+            .spacing(4),
+        );
+    }
+    let total: f64 = parcelas.iter().map(agregado::Parcela::total).sum();
+    let negrito = fontes::negrito(Tipo::CelulaTabela);
+    col.push(row![cel("Total:").font(negrito), celula_qtd(total).font(negrito)].spacing(4)).into()
 }
 
 /// Locais juntados na aba Necessidades, com a parte de cada um (pelo código dele).

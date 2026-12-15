@@ -211,6 +211,8 @@ pub enum ColunaProd {
     /// vai do item em tudo que foi vendido).
     VendaComposicao,
     EstoqueReal,
+    /// Quanto do item já está montado no estoque dos produtos que o levam na composição.
+    EstoqueAgregado,
     /// Consumo nos pedidos de venda concluídos do período do filtro, com as composições.
     VendaPeriodo,
     /// Coluna criada pelo usuário (ver `ConfigColunas::personalizadas`).
@@ -230,6 +232,7 @@ impl Coluna for ColunaProd {
         (Self::ProduzidoParcial, true),
         (Self::AProduzir, true),
         (Self::EstoqueReal, true),
+        (Self::EstoqueAgregado, true),
         (Self::Vendas, true),
         (Self::VendaComposicao, true),
         (Self::VendaPeriodo, true),
@@ -259,6 +262,7 @@ impl Coluna for ColunaProd {
             Self::ProduzidoParcial => "Produzido Parcial",
             Self::AProduzir => "À produzir",
             Self::EstoqueReal => "Estoque real",
+            Self::EstoqueAgregado => "Estoque Agregado",
             Self::Vendas => "Vendas",
             Self::VendaComposicao => "Venda Composição",
             Self::VendaPeriodo => "Venda por Período",
@@ -284,7 +288,8 @@ impl Coluna for ColunaProd {
             | Self::Vendas
             | Self::VendaComposicao
             | Self::VendaPeriodo
-            | Self::EstoqueReal => true,
+            | Self::EstoqueReal
+            | Self::EstoqueAgregado => true,
             Self::Codigo
             | Self::CodigoProprio
             | Self::Descricao
