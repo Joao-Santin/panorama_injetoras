@@ -35,6 +35,7 @@ use crate::{
     filtro::{self, AcaoFiltro, Busca, CampoFiltro, Filtro, TipoUso},
     fmt,
     fontes::{self, ComFonte, Tipo},
+    grafico_vendas::{self, GraficoVendas},
     historico::{self, ClienteAtivo, Registro},
     janelas::{self, Area, Janela, Retangulo},
     locais::{self, Local, Locais},
@@ -565,6 +566,8 @@ pub enum Message {
     /// O mesmo, na aba Necessidades (soma necessidade e estoque de todos os locais).
     JuntarLocaisNec(bool),
     ModoConfigProd(bool),
+    /// Subtela "Gráfico de vendas" da aba Produtos.
+    GraficoVendas(grafico_vendas::Msg),
     SelProduto(i64),
     FecharProduto,
     PaginaProd(usize),
@@ -882,6 +885,8 @@ pub struct App {
     /// Consumo de cada item no período da tabela, já com as composições (`consumo.rs`).
     venda_periodo_nec: ConsumoPeriodo,
     venda_periodo_prod: ConsumoPeriodo,
+    /// Pedidos de venda em orçamento abertos nas composições (coluna Venda Composição).
+    venda_composicao: ConsumoPeriodo,
     calendario: Option<CalendarioAberto>,
     perfis_nec: PainelPerfis,
     perfis_prod: PainelPerfis,
@@ -936,6 +941,7 @@ pub struct App {
     formula_nec: Option<EditorFormula<ColunaNec>>,
     formula_prod: Option<EditorFormula<ColunaProd>>,
     produto_sel: Option<i64>,
+    grafico_vendas: GraficoVendas,
     pagina_prod: usize,
     visao_composicao: VisaoComposicao,
     /// Texto do campo de quantidade da composição, como foi digitado.
@@ -1182,6 +1188,7 @@ impl App {
             base_prod: BaseData::default(),
             venda_periodo_nec: ConsumoPeriodo::default(),
             venda_periodo_prod: ConsumoPeriodo::default(),
+            venda_composicao: ConsumoPeriodo::default(),
             calendario: None,
             perfis_nec: PainelPerfis::default(),
             perfis_prod: PainelPerfis::default(),
@@ -1221,6 +1228,7 @@ impl App {
             formula_nec: None,
             formula_prod: None,
             produto_sel: None,
+            grafico_vendas: GraficoVendas::default(),
             pagina_prod: 0,
             visao_composicao: VisaoComposicao::Direta,
             qtd_pecas: QTD_PECAS_PADRAO.into(),
@@ -1340,6 +1348,13 @@ impl App {
                 self.grupo_ops.retain(|c| abertas.contains(c));
                 self.recalcular_venda_periodo(Tabela::Produtos);
                 self.recalcular_venda_periodo(Tabela::Necessidades);
+                self.venda_composicao = match &self.analise {
+                    Some(a) => a.vendas.as_ref().map_or_else(ConsumoPeriodo::default, |v| {
+                        consumo::consumo_em_aberto(v, a.composicoes.as_ref(), &self.locais)
+                    }),
+                    None => ConsumoPeriodo::default(),
+                };
+                self.grafico_vendas.recalcular(self.analise.as_ref(), &self.locais);
                 self.recalcular_grupo();
                 // OP que ficou selecionada da última vez: busca o realizado dela.
                 if self.op_sel.is_some() && self.confirmacoes.as_ref().map(|(op, _)| *op) != self.op_sel {
@@ -1953,6 +1968,17 @@ impl App {
                 }
                 self.recalcular_simulacoes();
             }
+            Message::GraficoVendas(grafico_vendas::Msg::Juntar(b)) => return self.update(Message::JuntarLocais(b)),
+            Message::GraficoVendas(m) => {
+                // Aberto ainda sem itens, começa pelo produto selecionado na tabela.
+                let primeiro = self
+                    .produto_sel
+                    .filter(|_| matches!(m, grafico_vendas::Msg::Abrir) && self.grafico_vendas.vazio())
+                    .map(grafico_vendas::Msg::Adicionar);
+                for m in std::iter::once(m).chain(primeiro) {
+                    self.grafico_vendas.update(m, self.analise.as_ref(), &self.locais, self.juntar_locais);
+                }
+            }
             Message::JuntarLocais(b) => {
                 self.juntar_locais = b;
                 // A cópia aberta some da lista: passa a valer o item de produção.
@@ -2180,6 +2206,7 @@ impl App {
             pagina_prod: self.pagina_prod,
             visao_composicao: self.visao_composicao,
             qtd_pecas: self.qtd_pecas.clone(),
+            grafico_vendas: self.grafico_vendas.sessao(),
             qualidade_sub,
             busca_qualidade,
             busca_checklists,
@@ -2231,6 +2258,7 @@ impl App {
         self.pagina_prod = s.pagina_prod;
         self.visao_composicao = s.visao_composicao;
         self.qtd_pecas = s.qtd_pecas;
+        self.grafico_vendas = GraficoVendas::da_sessao(s.grafico_vendas);
         self.qualidade.restaurar_sessao(s.qualidade_sub, s.busca_qualidade, s.busca_checklists);
         // Se a conta não tiver acesso à subtela, `ajustar_aba` volta para a Geral ao entrar.
         self.cfg_sub = s.cfg_sub;
@@ -5055,10 +5083,14 @@ impl App {
     // ------------------------------------------------------- Produtos ---
 
     fn view_produtos<'a>(&'a self, a: &'a Analise) -> Element<'a, Message> {
+        if self.grafico_vendas.aberto {
+            return self.grafico_vendas.view(a, &self.locais, self.juntar_locais).map(Message::GraficoVendas);
+        }
         let ctx = CtxProd {
             a,
             produzido: &self.produzido_parcial,
             venda_periodo: &self.venda_periodo_prod,
+            venda_composicao: &self.venda_composicao,
             locais: self.locais_juntados(),
             cfg: &self.config_prod,
         };
@@ -5080,6 +5112,9 @@ impl App {
                 .width(420),
             space::horizontal(),
             text(format!("{} produtos", pag.total)).fonte(Tipo::Comum, 13),
+            button(text("Gráfico de vendas").fonte(Tipo::Botoes, 13))
+                .style(button::secondary)
+                .on_press(Message::GraficoVendas(grafico_vendas::Msg::Abrir)),
             botao_filtro(Tabela::Produtos, self.modo_filtro_prod, self.ativos_prod()),
             self.botao_perfis(Tabela::Produtos),
             botao_config_colunas(self.modo_config_prod, Message::ModoConfigProd(!self.modo_config_prod)),
@@ -5547,6 +5582,8 @@ struct CtxProd<'a> {
     produzido: &'a HashMap<i64, f64>,
     /// Consumo de cada item no período do filtro, com as composições.
     venda_periodo: &'a ConsumoPeriodo,
+    /// Pedidos de venda em orçamento abertos nas composições.
+    venda_composicao: &'a ConsumoPeriodo,
     /// `Some` com os locais juntados.
     locais: Option<&'a Locais>,
     cfg: &'a ConfigColunas<ColunaProd>,
@@ -5596,6 +5633,11 @@ impl<'a> CtxProd<'a> {
         self.venda_periodo.de(p.codigo, self.locais.is_some())
     }
 
+    /// Com os locais juntados, já vem somado com as cópias (sem contar duas vezes).
+    fn venda_composicao(self, p: &Produto) -> f64 {
+        self.venda_composicao.de(p.codigo, self.locais.is_some())
+    }
+
     /// Com os locais juntados, o estoque é a soma de todos os locais.
     fn estoque(self, p: &Produto) -> f64 {
         self.locais.map_or(p.estoque, |l| l.total(p))
@@ -5614,6 +5656,7 @@ impl<'a> CtxProd<'a> {
             ColunaProd::AProduzir => self.programado(p) - self.produzido(p),
             ColunaProd::Vendas => self.vendas(p),
             ColunaProd::VendaPeriodo => self.venda_periodo(p),
+            ColunaProd::VendaComposicao => self.venda_composicao(p),
             ColunaProd::EstoqueReal => self.estoque(p) + self.produzido(p),
             ColunaProd::Codigo
             | ColunaProd::CodigoProprio
@@ -5702,6 +5745,10 @@ fn coluna_produto<'a>(
         }),
         ColunaProd::VendaPeriodo => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.venda_periodo(p) {
             v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_periodo.parte(c), v, celula_qtd),
+            _ => sem_valor(),
+        }),
+        ColunaProd::VendaComposicao => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.venda_composicao(p) {
+            v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_composicao.parte(c), v, celula_qtd),
             _ => sem_valor(),
         }),
         ColunaProd::EstoqueReal => col_num_cor(cor, titulo, peso, move |p: P<'a>| {

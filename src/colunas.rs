@@ -207,6 +207,9 @@ pub enum ColunaProd {
     AProduzir,
     /// Soma das quantidades nos pedidos de venda em orçamento.
     Vendas,
+    /// Os pedidos de venda em orçamento abertos nas composições (venda direta + o que
+    /// vai do item em tudo que foi vendido).
+    VendaComposicao,
     EstoqueReal,
     /// Consumo nos pedidos de venda concluídos do período do filtro, com as composições.
     VendaPeriodo,
@@ -228,6 +231,7 @@ impl Coluna for ColunaProd {
         (Self::AProduzir, true),
         (Self::EstoqueReal, true),
         (Self::Vendas, true),
+        (Self::VendaComposicao, true),
         (Self::VendaPeriodo, true),
         (Self::EstoqueMinimo, true),
         (Self::PesoLiquido, true),
@@ -256,6 +260,7 @@ impl Coluna for ColunaProd {
             Self::AProduzir => "À produzir",
             Self::EstoqueReal => "Estoque real",
             Self::Vendas => "Vendas",
+            Self::VendaComposicao => "Venda Composição",
             Self::VendaPeriodo => "Venda por Período",
             Self::Personalizada(_) => "Coluna personalizada",
         }
@@ -277,6 +282,7 @@ impl Coluna for ColunaProd {
             | Self::ProduzidoParcial
             | Self::AProduzir
             | Self::Vendas
+            | Self::VendaComposicao
             | Self::VendaPeriodo
             | Self::EstoqueReal => true,
             Self::Codigo

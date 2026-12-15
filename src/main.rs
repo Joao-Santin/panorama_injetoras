@@ -37,6 +37,8 @@ mod fmt;
 mod fiqi;
 mod fontes;
 mod formula;
+mod grafico;
+mod grafico_vendas;
 mod gui;
 mod historico;
 mod janelas;

@@ -9,13 +9,13 @@
 //!
 //! As quantidades da composição entram com a perda cadastrada, igual à aba Necessidades.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Local, NaiveDate};
 
 use crate::{
     locais::Locais,
-    modelo::{ItemComposicao, VendaConcluida},
+    modelo::{ItemComposicao, ItemVenda, VendaConcluida},
 };
 
 /// Período de busca, com as duas pontas inclusive.
@@ -183,13 +183,64 @@ pub fn consumo_por_periodo(
     periodo: Periodo,
     base: BaseData,
 ) -> ConsumoPeriodo {
+    consumo_das_vendas(vendas_diretas(vendas, periodo, base), composicoes, &copia_de(locais))
+}
+
+/// O mesmo consumo, separado em fatias do período (dia, mês...): `fatia` diz em qual cada
+/// data cai. As fatias sem venda não vêm.
+pub fn consumo_por_fatia(
+    vendas: &[VendaConcluida],
+    composicoes: Option<&HashMap<i64, Vec<ItemComposicao>>>,
+    locais: &Locais,
+    periodo: Periodo,
+    base: BaseData,
+    fatia: impl Fn(NaiveDate) -> NaiveDate,
+) -> BTreeMap<NaiveDate, ConsumoPeriodo> {
+    let mut diretas: BTreeMap<NaiveDate, HashMap<i64, f64>> = BTreeMap::new();
+    for v in vendas {
+        let Some(d) = base.data(v).filter(|d| periodo.contem(*d)) else { continue };
+        let total = diretas.entry(fatia(d)).or_default();
+        for &(cod, quant) in &v.itens {
+            *total.entry(cod).or_insert(0.0) += quant;
+        }
+    }
+    let copia_de = copia_de(locais);
+    diretas.into_iter().map(|(d, v)| (d, consumo_das_vendas(v, composicoes, &copia_de))).collect()
+}
+
+/// "Venda Composição": os pedidos de venda em orçamento (coluna Vendas) abertos nas
+/// composições, do mesmo jeito que a Venda por Período. Ex.: 6.000 cj vendidos de
+/// 2100087 dão 6.000 nele e em cada item da composição dele pela conta cadastrada
+/// (1 por conjunto → 6.000; a MP soma os kg que a composição pede).
+pub fn consumo_em_aberto(
+    vendas: &HashMap<i64, Vec<ItemVenda>>,
+    composicoes: Option<&HashMap<i64, Vec<ItemComposicao>>>,
+    locais: &Locais,
+) -> ConsumoPeriodo {
+    let diretas = vendas
+        .iter()
+        .map(|(cod, itens)| (*cod, itens.iter().map(|i| i.quant).sum::<f64>()))
+        .filter(|(_, q)| *q != 0.0)
+        .collect();
+    consumo_das_vendas(diretas, composicoes, &copia_de(locais))
+}
+
+/// Cópia em outro local → item de produção.
+fn copia_de(locais: &Locais) -> HashMap<i64, i64> {
+    locais.outros.iter().flat_map(|(alvo, v)| v.iter().map(move |x| (x.codigo, *alvo))).collect()
+}
+
+/// Abre as vendas diretas de cada produto nas composições (ver `consumo_por_periodo`).
+fn consumo_das_vendas(
+    diretas: HashMap<i64, f64>,
+    composicoes: Option<&HashMap<i64, Vec<ItemComposicao>>>,
+    copia_de: &HashMap<i64, i64>,
+) -> ConsumoPeriodo {
     let vazio = HashMap::new();
-    let copia_de: HashMap<i64, i64> =
-        locais.outros.iter().flat_map(|(alvo, v)| v.iter().map(move |x| (x.codigo, *alvo))).collect();
-    let mut diretas: Vec<(i64, f64)> = vendas_diretas(vendas, periodo, base).into_iter().collect();
+    let mut diretas: Vec<(i64, f64)> = diretas.into_iter().collect();
     diretas.sort_by_key(|(c, _)| *c); // ordem fixa: a soma sai sempre igual
     let explodir = |juntar: bool| {
-        let mut e = Explosao { composicoes: composicoes.unwrap_or(&vazio), copia_de: &copia_de, juntar, total: HashMap::new(), partes: HashMap::new() };
+        let mut e = Explosao { composicoes: composicoes.unwrap_or(&vazio), copia_de, juntar, total: HashMap::new(), partes: HashMap::new() };
         // Juntando, a venda das cópias soma na do pai antes de explodir.
         let mut vendas: Vec<(i64, f64)> = Vec::new();
         for &(cod, qtd) in &diretas {
@@ -408,6 +459,36 @@ mod testes {
         // e o bico conta a bomba de dentro do kit.
         assert_eq!((c.de(BOMBA, false), c.de(KIT, false), c.de(MANGUEIRA, false), c.de(CORPO, false)), (960.0, 1170.0, 1170.0, 180.0));
         assert_eq!(c.de(BICO, false), 2.0 * (960.0 + 1170.0) + 5.0);
+    }
+
+    #[test]
+    fn venda_em_aberto_abre_nas_composicoes() {
+        let comp = composicoes(&[(BOMBA, &[(BICO, 1.0, 0.0), (FILTRO, 0.008621, 0.0)])]);
+        let pedido = |pv, quant| ItemVenda {
+            pv,
+            cliente: String::new(),
+            vendedor: String::new(),
+            dt_venda: String::new(),
+            dt_entrega: String::new(),
+            quant,
+        };
+        let vendas = HashMap::from([(BOMBA, vec![pedido(1, 4000.0), pedido(2, 2000.0)])]);
+        let c = consumo_em_aberto(&vendas, Some(&comp), &Locais::default());
+        assert_eq!(c.de(BOMBA, false), 6000.0);
+        assert_eq!(c.de(BICO, false), 6000.0);
+        assert!((c.de(FILTRO, false) - 51.726).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fatias_somam_o_mesmo_que_o_periodo() {
+        let comp = composicoes(&[(BOMBA, &[(BICO, 2.0, 0.0)])]);
+        let vendas = [venda(1, 3, &[(BOMBA, 10.0)]), venda(2, 3, &[(BICO, 1.0)]), venda(3, 9, &[(BOMBA, 5.0)]), venda(4, 25, &[(BOMBA, 99.0)])];
+        let p = Periodo { de: d(1), ate: d(15) };
+        let f = consumo_por_fatia(&vendas, Some(&comp), &Locais::default(), p, BaseData::Entrega, |d| d);
+        assert_eq!(f.keys().copied().collect::<Vec<_>>(), [d(3), d(9)]);
+        assert_eq!((f[&d(3)].de(BICO, false), f[&d(9)].de(BICO, false)), (21.0, 10.0));
+        let total = consumo_por_periodo(&vendas, Some(&comp), &Locais::default(), p, BaseData::Entrega);
+        assert_eq!(f.values().map(|c| c.de(BICO, true)).sum::<f64>(), total.de(BICO, true));
     }
 
     #[test]

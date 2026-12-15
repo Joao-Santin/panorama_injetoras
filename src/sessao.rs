@@ -19,6 +19,7 @@ use crate::{
     config,
     consumo::{BaseData, Periodo},
     filtro::Filtro,
+    grafico_vendas,
     gui::{FiltroGrav, OrdemNec, OrdemOp, SubConfig, VisaoComposicao},
     ordenacao::OrdemColuna,
     qualidade,
@@ -73,6 +74,7 @@ pub struct Sessao {
     pub pagina_prod: usize,
     pub visao_composicao: VisaoComposicao,
     pub qtd_pecas: String,
+    pub grafico_vendas: grafico_vendas::Salvo,
 
     // Qualidade
     pub qualidade_sub: qualidade::Sub,
@@ -127,6 +129,7 @@ impl Default for Sessao {
             pagina_prod: 0,
             visao_composicao: VisaoComposicao::Direta,
             qtd_pecas: "1".into(),
+            grafico_vendas: grafico_vendas::Salvo::default(),
             qualidade_sub: qualidade::Sub::default(),
             busca_qualidade: String::new(),
             busca_checklists: String::new(),
