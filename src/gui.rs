@@ -1,7 +1,7 @@
 //! Interface gráfica (iced) do panorama de necessidades de materiais.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, mpsc},
 };
@@ -26,11 +26,11 @@ use crate::{
     calculo::{self, Alerta, Necessidade, Resultado},
     calendario,
     coleta::{self, Analise, DadosBrutos, Progresso},
-    colunas::{AcaoColuna, Alvo, Coluna, ColunaNec, ColunaPersonalizada, ColunaProd, ConfigColunas, CorColuna, Rgb},
+    colunas::{self, AcaoColuna, Alvo, Coluna, ColunaNec, ColunaPersonalizada, ColunaProd, ConfigColunas, CorColuna, Rgb},
     formula::{self, Formato, Operador, Termo},
     ordenacao::{self, Chave, OrdemColuna},
     config,
-    consumo::{self, Atalho, BaseData, ConsumoPeriodo, Periodo},
+    consumo::{self, Atalho, BaseData, ConsumoPeriodo, Periodo, PorPv},
     conta::{self, Cadastro, Conta},
     estrutura::{self, Estrutura, MaterialSomado, No, TipoNo},
     filtro::{self, AcaoFiltro, Busca, CampoFiltro, Filtro, TipoUso},
@@ -534,6 +534,10 @@ pub enum Message {
     Colunas(Tabela, AcaoColuna),
     /// Editor de coluna personalizada do painel "Configurar colunas".
     Formula(Tabela, AcaoFormula),
+    /// Abre ou fecha a subtela "Casas decimais por Un." de Configurar colunas.
+    CasasAbrir(Tabela, bool),
+    /// Casas decimais da Un. (`None` = como sempre).
+    Casas(Tabela, String, Option<u8>),
     /// Abre (ou fecha) o seletor de cores da coluna `usize` da tabela.
     CorAbrir(Tabela, usize),
     CorAlvo(Alvo),
@@ -888,6 +892,8 @@ pub struct App {
     venda_periodo_prod: ConsumoPeriodo,
     /// Pedidos de venda em orçamento abertos nas composições (coluna Venda Composição).
     venda_composicao: ConsumoPeriodo,
+    /// A mesma conta aberta por PV.
+    venda_composicao_pv: PorPv,
     /// Item → produtos em estoque que o levam na composição (coluna Estoque Agregado).
     agregado: HashMap<i64, Vec<agregado::Parcela>>,
     calendario: Option<CalendarioAberto>,
@@ -943,6 +949,8 @@ pub struct App {
     /// Editor de coluna personalizada aberto (um por tabela).
     formula_nec: Option<EditorFormula<ColunaNec>>,
     formula_prod: Option<EditorFormula<ColunaProd>>,
+    /// Tabela com a subtela "Casas decimais por Un." aberta em Configurar colunas.
+    casas_aberta: Option<Tabela>,
     produto_sel: Option<i64>,
     grafico_vendas: GraficoVendas,
     pagina_prod: usize,
@@ -1192,6 +1200,7 @@ impl App {
             venda_periodo_nec: ConsumoPeriodo::default(),
             venda_periodo_prod: ConsumoPeriodo::default(),
             venda_composicao: ConsumoPeriodo::default(),
+            venda_composicao_pv: PorPv::default(),
             agregado: HashMap::new(),
             calendario: None,
             perfis_nec: PainelPerfis::default(),
@@ -1231,6 +1240,7 @@ impl App {
             editor_cor: None,
             formula_nec: None,
             formula_prod: None,
+            casas_aberta: None,
             produto_sel: None,
             grafico_vendas: GraficoVendas::default(),
             pagina_prod: 0,
@@ -1357,6 +1367,12 @@ impl App {
                         consumo::consumo_em_aberto(v, a.composicoes.as_ref(), &self.locais)
                     }),
                     None => ConsumoPeriodo::default(),
+                };
+                self.venda_composicao_pv = match &self.analise {
+                    Some(a) => a.vendas.as_ref().map_or_else(PorPv::default, |v| {
+                        consumo::consumo_em_aberto_por_pv(v, a.composicoes.as_ref(), &self.locais)
+                    }),
+                    None => PorPv::default(),
                 };
                 self.agregado = self
                     .analise
@@ -1533,6 +1549,9 @@ impl App {
             // Os dois painéis ocupam o mesmo lugar: abrir um fecha o outro.
             Message::ModoConfigNec(b) => {
                 self.modo_config_nec = b;
+                if !b && self.casas_aberta == Some(Tabela::Necessidades) {
+                    self.casas_aberta = None;
+                }
                 self.modo_simulacoes &= !b;
                 self.modo_filtro_nec &= !b;
                 self.perfis_nec.aberto &= !b;
@@ -1855,6 +1874,20 @@ impl App {
                 }
                 return Task::batch([antes, self.gravar_colunas(tabela)]);
             }
+            Message::CasasAbrir(tabela, aberta) => {
+                self.casas_aberta = if aberta {
+                    Some(tabela)
+                } else {
+                    self.casas_aberta.filter(|t| *t != tabela)
+                };
+            }
+            Message::Casas(tabela, unidade, casas) => {
+                match tabela {
+                    Tabela::Necessidades => self.config_nec.definir_casas(&unidade, casas),
+                    Tabela::Produtos => self.config_prod.definir_casas(&unidade, casas),
+                }
+                return self.gravar_colunas(tabela);
+            }
             Message::Formula(tabela, acao) => {
                 // Criar ou excluir uma coluna muda as posições: o seletor de cores grava e fecha antes.
                 let antes = self.fechar_editor_cor(true);
@@ -2002,6 +2035,9 @@ impl App {
             }
             Message::ModoConfigProd(b) => {
                 self.modo_config_prod = b;
+                if !b && self.casas_aberta == Some(Tabela::Produtos) {
+                    self.casas_aberta = None;
+                }
                 self.modo_filtro_prod &= !b;
                 self.perfis_prod.aberto &= !b;
                 if !b {
@@ -2857,6 +2893,25 @@ impl App {
     /// Cópias em outros locais, quando a opção de juntá-las está ligada.
     fn locais_juntados(&self) -> Option<&Locais> {
         self.juntar_locais.then_some(&self.locais)
+    }
+
+    /// Com a subtela "Casas decimais por Un." aberta nesta tabela: cada Un. que os produtos
+    /// usam (e as já configuradas), com quantos produtos a usam e as casas escolhidas.
+    fn unidades_casas<C: Coluna>(&self, tabela: Tabela, cfg: &ConfigColunas<C>) -> Option<Vec<LinhaCasas>> {
+        if self.casas_aberta != Some(tabela) {
+            return None;
+        }
+        let mut contagem: BTreeMap<String, usize> = BTreeMap::new();
+        for p in self.analise.iter().flat_map(|a| a.produtos.values()) {
+            let u = colunas::chave_unidade(&p.unidade);
+            if !u.is_empty() {
+                *contagem.entry(u).or_insert(0) += 1;
+            }
+        }
+        for (u, _) in &cfg.casas {
+            contagem.entry(u.clone()).or_insert(0);
+        }
+        Some(contagem.into_iter().map(|(unidade, produtos)| LinhaCasas { casas: cfg.casas_de(&unidade), unidade, produtos }).collect())
     }
 
     /// Cada um vem com a nota da busca por aproximação (0 com a busca vazia).
@@ -3937,7 +3992,7 @@ impl App {
         let tabela = column![cabecalho, lista].width(Fill);
         // Em modo de configuração, o painel fica à direita da tabela (prévia ao vivo).
         let tabela: Element<'a, Message> = if self.modo_config_nec {
-            row![container(tabela).width(Fill), view_config_colunas(&self.config_nec, Tabela::Necessidades, self.editor_cor.as_ref(), self.formula_nec.as_ref())].spacing(12).into()
+            row![container(tabela).width(Fill), view_config_colunas(&self.config_nec, Tabela::Necessidades, self.editor_cor.as_ref(), self.formula_nec.as_ref(), self.unidades_casas(Tabela::Necessidades, &self.config_nec))].spacing(12).into()
         } else if self.modo_simulacoes {
             row![container(tabela).width(Fill), self.view_simulacoes(a)].spacing(12).into()
         } else if self.modo_filtro_nec {
@@ -5100,6 +5155,7 @@ impl App {
             produzido: &self.produzido_parcial,
             venda_periodo: &self.venda_periodo_prod,
             venda_composicao: &self.venda_composicao,
+            venda_composicao_pv: &self.venda_composicao_pv,
             agregado: &self.agregado,
             locais: self.locais_juntados(),
             cfg: &self.config_prod,
@@ -5163,7 +5219,7 @@ impl App {
         let tabela = tabela.push(column![cabecalho, rolagem(lista).id(ID_LISTA_PRODUTOS).height(Fill)].width(Fill));
         // Em modo de configuração, o painel fica à direita da tabela (prévia ao vivo).
         let tabela: Element<'a, Message> = if self.modo_config_prod {
-            row![container(tabela).width(Fill), view_config_colunas(&self.config_prod, Tabela::Produtos, self.editor_cor.as_ref(), self.formula_prod.as_ref())].spacing(12).into()
+            row![container(tabela).width(Fill), view_config_colunas(&self.config_prod, Tabela::Produtos, self.editor_cor.as_ref(), self.formula_prod.as_ref(), self.unidades_casas(Tabela::Produtos, &self.config_prod))].spacing(12).into()
         } else if self.modo_filtro_prod {
             row![container(tabela).width(Fill), self.view_filtro(a, Tabela::Produtos)].spacing(12).into()
         } else if self.perfis_prod.aberto {
@@ -5226,6 +5282,95 @@ fn campo_filtro<'a>(rotulo: &'a str, campo: impl Into<Element<'a, Message>>) -> 
     column![text(rotulo).fonte(Tipo::Pequeno, 12).style(text::secondary), campo.into()].spacing(4).into()
 }
 
+/// Uma Un. na subtela "Casas decimais por Un.".
+#[derive(Debug, Clone)]
+struct LinhaCasas {
+    unidade: String,
+    /// Quantos produtos usam esta Un.
+    produtos: usize,
+    casas: Option<u8>,
+}
+
+/// Opção da lista de casas decimais; `None` = automático (como sempre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpcaoCasas(Option<u8>);
+
+impl OpcaoCasas {
+    fn todas() -> Vec<Self> {
+        std::iter::once(Self(None)).chain((0..=colunas::MAX_CASAS).map(|n| Self(Some(n)))).collect()
+    }
+}
+
+impl std::fmt::Display for OpcaoCasas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => write!(f, "Automático"),
+            Some(0) => write!(f, "Inteiro (0 casas)"),
+            Some(1) => write!(f, "1 casa decimal"),
+            Some(n) => write!(f, "{n} casas decimais"),
+        }
+    }
+}
+
+/// Subtela de Configurar colunas: as casas decimais dos números de cada linha pela Un. dela.
+fn view_casas_unidade<'a>(tabela: Tabela, linhas: Vec<LinhaCasas>) -> Column<'a, Message> {
+    let mut col = column![
+        row![
+            text("Casas decimais por Un.").fonte_negrito(Tipo::Subtitulos, 14),
+            space::horizontal(),
+            button(text("Voltar às colunas").fonte(Tipo::Botoes, 12))
+                .style(button::secondary)
+                .on_press(Message::CasasAbrir(tabela, false)),
+        ]
+        .align_y(Center),
+        text(
+            "Escolha como os números de cada linha aparecem, pela Un. do item: vale para todas as \
+             colunas de quantidade da linha (estoque, vendas, necessidade, saldo...) e para as colunas \
+             criadas com o formato Quantidade. Peso, preço e custo não mudam. \"Automático\" é como \
+             sempre foi: inteiro quando o número é redondo, senão 3 casas.",
+        )
+        .fonte(Tipo::Notas, 11)
+        .style(text::secondary),
+    ]
+    .spacing(6);
+    if linhas.is_empty() {
+        return col.push(text("Nenhuma Un. encontrada: os dados do eGestor ainda não foram carregados.").fonte(Tipo::Pequeno, 12));
+    }
+    let exemplo = 1234.5678;
+    for l in linhas {
+        let unidade = l.unidade.clone();
+        let escolha = pick_list(OpcaoCasas::todas(), Some(OpcaoCasas(l.casas)), move |o: OpcaoCasas| {
+            Message::Casas(tabela, unidade.clone(), o.0)
+        })
+        .text_size(fontes::tamanho(Tipo::Campos, 12))
+        .font(fontes::fonte(Tipo::Campos))
+        .width(170);
+        let produtos = match l.produtos {
+            0 => "nenhum produto".to_string(),
+            1 => "1 produto".to_string(),
+            n => format!("{} produtos", fmt::num(n as f64, 0)),
+        };
+        col = col.push(
+            container(
+                row![
+                    column![
+                        text(l.unidade).fonte_negrito(Tipo::Comum, 13),
+                        text(produtos).fonte(Tipo::Notas, 11).style(text::secondary),
+                    ]
+                    .width(Fill),
+                    text(Casas(l.casas).texto(exemplo)).fonte(Tipo::Pequeno, 12).style(text::secondary).width(90).align_x(Right),
+                    escolha,
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .padding([3, 6])
+            .style(if l.casas.is_some() { container::rounded_box } else { container::transparent }),
+        );
+    }
+    col
+}
+
 fn botao_config_colunas<'a>(ativo: bool, ao_clicar: Message) -> Element<'a, Message> {
     let estilo: EstiloBotao = if ativo { button::primary } else { button::secondary };
     button(text(if ativo { "Concluir configuração" } else { "Configurar colunas" }).fonte(Tipo::Botoes, 13))
@@ -5240,8 +5385,10 @@ fn view_config_colunas<'a, C: Coluna>(
     tabela: Tabela,
     editor: Option<&'a EditorCor>,
     formula: Option<&'a EditorFormula<C>>,
+    casas: Option<Vec<LinhaCasas>>,
 ) -> Element<'a, Message> {
     let acao = move |a: AcaoColuna| Message::Colunas(tabela, a);
+    let casas_aberta = casas.is_some();
     let total = cfg.colunas.len();
     let editor = editor.filter(|e| e.tabela == tabela);
     let mut lista = column![].spacing(4);
@@ -5301,11 +5448,11 @@ fn view_config_colunas<'a, C: Coluna>(
         }
     }
     let n_vis = cfg.visiveis().count();
-    let corpo: Element<'a, Message> = match formula {
-        Some(f) => scrollable(view_editor_formula(cfg, tabela, f).padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO }))
-            .height(Fill)
-            .into(),
-        None => scrollable(lista.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill).into(),
+    let folga = iced::Padding { right: 14.0, ..iced::Padding::ZERO };
+    let corpo: Element<'a, Message> = match (formula, casas) {
+        (Some(f), _) => scrollable(view_editor_formula(cfg, tabela, f).padding(folga)).height(Fill).into(),
+        (None, Some(linhas)) => scrollable(view_casas_unidade(tabela, linhas).padding(folga)).height(Fill).into(),
+        (None, None) => scrollable(lista.padding(folga)).height(Fill).into(),
     };
     container(
         column![
@@ -5320,6 +5467,9 @@ fn view_config_colunas<'a, C: Coluna>(
             row![
                 button(text("Mostrar todas").fonte(Tipo::Botoes, 12)).style(button::secondary).on_press(acao(AcaoColuna::MostrarTodas)),
                 button(text("Restaurar padrão").fonte(Tipo::Botoes, 12)).style(button::secondary).on_press(acao(AcaoColuna::Padrao)),
+                button(text("Casas decimais por Un.").fonte(Tipo::Botoes, 12))
+                    .style(if casas_aberta { button::primary } else { button::secondary })
+                    .on_press(Message::CasasAbrir(tabela, !casas_aberta)),
                 space::horizontal(),
                 button(text("+ Criar coluna").fonte(Tipo::Botoes, 12))
                     .style(button::primary)
@@ -5594,6 +5744,8 @@ struct CtxProd<'a> {
     venda_periodo: &'a ConsumoPeriodo,
     /// Pedidos de venda em orçamento abertos nas composições.
     venda_composicao: &'a ConsumoPeriodo,
+    /// A mesma conta aberta por PV.
+    venda_composicao_pv: &'a PorPv,
     /// Item → produtos em estoque que o levam na composição.
     agregado: &'a HashMap<i64, Vec<agregado::Parcela>>,
     /// `Some` com os locais juntados.
@@ -5736,10 +5888,13 @@ fn coluna_produto<'a>(
     let peso = if locais.is_some() { 3 } else { 2 };
     let cor = cfg.cor_de(c);
     type P<'x> = &'x Produto;
+    // Casas decimais pela Un. da linha (com os locais juntados, a do item de produção).
+    let k = move |p: &Produto| Casas::da(cfg, &p.unidade);
+    let casas_de = move |codigo: i64| a.produtos.get(&codigo).map_or_else(Casas::default, |p| k(p));
     match c {
         ColunaProd::Personalizada(_) => {
             let def = cfg.personalizada(c);
-            col_num_cor(cor, titulo, 2, move |p: P<'a>| celula_formula(def, |x| ctx.valor(x, p)))
+            col_num_cor(cor, titulo, 2, move |p: P<'a>| celula_formula(def, k(p), |x| ctx.valor(x, p)))
         }
         ColunaProd::Codigo => col_num_cor(cor, titulo, 1, |p: P<'a>| cel(p.codigo.to_string())),
         ColunaProd::CodigoProprio => col_cor(cor, titulo, 2, |p: P<'a>| cel(p.codigo_proprio.as_str())),
@@ -5756,13 +5911,15 @@ fn coluna_produto<'a>(
             Some(_) => cel("Não").style(text::secondary),
         }),
         ColunaProd::Unidade => col_cor(cor, titulo, 1, |p: P<'a>| cel(p.unidade.as_str())),
-        ColunaProd::Estoque => col_num_cor(cor, titulo, peso, move |p: P<'a>| ctx.celula(p, |_, estoque| estoque, ctx.estoque(p), celula_estoque)),
+        ColunaProd::Estoque => col_num_cor(cor, titulo, peso, move |p: P<'a>| {
+            ctx.celula(p, |_, estoque| estoque, ctx.estoque(p), move |v| k(p).estoque(v))
+        }),
         ColunaProd::ProduzidoParcial => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.produzido(p) {
-            v if v > 0.0 => ctx.celula(p, |c, _| ctx.produzido_de(c), v, celula_qtd),
+            v if v > 0.0 => ctx.celula(p, |c, _| ctx.produzido_de(c), v, move |v| k(p).qtd(v)),
             _ => sem_valor(),
         }),
         ColunaProd::ProgProd => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.programado(p) {
-            v if v != 0.0 => ctx.celula(p, |c, _| a.programado_de(c), v, celula_qtd),
+            v if v != 0.0 => ctx.celula(p, |c, _| a.programado_de(c), v, move |v| k(p).qtd(v)),
             _ => sem_valor(),
         }),
         ColunaProd::AProduzir => col_num_cor(cor, titulo, peso, move |p: P<'a>| {
@@ -5771,27 +5928,43 @@ fn coluna_produto<'a>(
                 return sem_valor();
             }
             // Negativo = produziu mais do que as OPs pedem.
-            ctx.celula(p, |c, _| a.programado_de(c) - ctx.produzido_de(c), prog - feito, celula_qtd)
+            ctx.celula(p, |c, _| a.programado_de(c) - ctx.produzido_de(c), prog - feito, move |v| k(p).qtd(v))
         }),
         ColunaProd::Vendas => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.vendas(p) {
-            v if v != 0.0 => ctx.celula(p, |c, _| a.total_vendas(c), v, celula_qtd),
+            v if v != 0.0 => celula_pvs(
+                locais,
+                p.codigo,
+                |c| a.vendas_de(c).iter().map(|i| (i.pv, i.quant)).collect(),
+                |c| a.total_vendas(c),
+                v,
+                k(p),
+            ),
             _ => sem_valor(),
         }),
         ColunaProd::VendaPeriodo => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.venda_periodo(p) {
-            v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_periodo.parte(c), v, celula_qtd),
+            v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_periodo.parte(c), v, move |v| k(p).qtd(v)),
             _ => sem_valor(),
         }),
-        ColunaProd::EstoqueAgregado => {
-            col_num_cor(cor, titulo, 4, move |p: P<'a>| celula_agregado(&ctx.parcelas_agregado(p)))
-        }
+        ColunaProd::EstoqueAgregado => col_num_cor(cor, titulo, 4, move |p: P<'a>| {
+            celula_agregado(&ctx.parcelas_agregado(p), k(p), casas_de)
+        }),
         ColunaProd::VendaComposicao => col_num_cor(cor, titulo, peso, move |p: P<'a>| match ctx.venda_composicao(p) {
-            v if v != 0.0 => ctx.celula(p, |c, _| ctx.venda_composicao.parte(c), v, celula_qtd),
+            v if v != 0.0 => {
+                let (contas, pvs) = (ctx.venda_composicao, ctx.venda_composicao_pv);
+                // Juntando, cada local mostra a parte dele; separado, o item mostra o próprio total.
+                match locais {
+                    Some(_) => celula_pvs(locais, p.codigo, |c| pvs.parte(c).to_vec(), |c| contas.parte(c), v, k(p)),
+                    None => celula_pvs(None, p.codigo, |c| pvs.de(c).to_vec(), |c| contas.de(c, false), v, k(p)),
+                }
+            }
             _ => sem_valor(),
         }),
         ColunaProd::EstoqueReal => col_num_cor(cor, titulo, peso, move |p: P<'a>| {
-            ctx.celula(p, |c, estoque| estoque + ctx.produzido_de(c), ctx.estoque(p) + ctx.produzido(p), celula_qtd)
+            let total = ctx.estoque(p) + ctx.produzido(p);
+            ctx.celula(p, |c, estoque| estoque + ctx.produzido_de(c), total, move |v| k(p).qtd(v))
         }),
-        ColunaProd::EstoqueMinimo => col_num_cor(cor, titulo, 2, |p: P<'a>| cel(fmt::qtd(p.estoque_minimo))),
+        // Peso (sempre kg) e preços não seguem a Un. da linha.
+        ColunaProd::EstoqueMinimo => col_num_cor(cor, titulo, 2, move |p: P<'a>| cel(k(p).texto(p.estoque_minimo))),
         ColunaProd::PesoLiquido => col_num_cor(cor, titulo, 2, |p: P<'a>| cel(fmt::num(p.peso_liquido, 4))),
         ColunaProd::PrecoCusto => col_num_cor(cor, titulo, 2, |p: P<'a>| cel(fmt::moeda(p.preco_custo))),
         ColunaProd::PrecoVenda => col_num_cor(cor, titulo, 2, |p: P<'a>| cel(fmt::moeda(p.preco_venda))),
@@ -6129,20 +6302,40 @@ fn view_vendas<'a>(p: &'a Produto, vendas: Vec<(&'a str, &'a ItemVenda)>, juntad
         .into()
 }
 
-fn celula_saldo<'a>(saldo: f64) -> iced::widget::Text<'a> {
-    let e: EstiloTexto = if saldo < 0.0 { text::danger } else { text::success };
-    cel(fmt::qtd(saldo)).style(e)
+/// Casas decimais dos números de uma linha, pela Un. dela (subtela "Casas decimais por Un."
+/// de Configurar colunas). `None` = como sempre: inteiro se redondo, senão 3 casas.
+#[derive(Debug, Clone, Copy, Default)]
+struct Casas(Option<u8>);
+
+impl Casas {
+    fn da<C: Coluna>(cfg: &ConfigColunas<C>, unidade: &str) -> Self {
+        Self(cfg.casas_de(unidade))
+    }
+
+    fn texto(self, v: f64) -> String {
+        self.0.map_or_else(|| fmt::qtd(v), |n| fmt::num(v, n.into()))
+    }
+
+    /// O estoque, que sem configuração sai sempre com 3 casas.
+    fn texto_estoque(self, v: f64) -> String {
+        self.0.map_or_else(|| fmt::estoque(v), |n| fmt::num(v, n.into()))
+    }
+
+    /// Quantidade, em vermelho se for negativa.
+    fn qtd<'a>(self, v: f64) -> iced::widget::Text<'a> {
+        cel(self.texto(v)).style(if v < 0.0 { text::danger } else { sem_cor })
+    }
+
+    fn estoque<'a>(self, v: f64) -> iced::widget::Text<'a> {
+        cel(self.texto_estoque(v)).style(if v < 0.0 { text::danger } else { sem_cor })
+    }
+
+    fn saldo<'a>(self, saldo: f64) -> iced::widget::Text<'a> {
+        let e: EstiloTexto = if saldo < 0.0 { text::danger } else { text::success };
+        cel(self.texto(saldo)).style(e)
+    }
 }
 
-/// Quantidade, em vermelho se for negativa.
-fn celula_qtd<'a>(v: f64) -> iced::widget::Text<'a> {
-    cel(fmt::qtd(v)).style(if v < 0.0 { text::danger } else { sem_cor })
-}
-
-/// Como `celula_qtd`, sempre com as 3 casas do estoque.
-fn celula_estoque<'a>(v: f64) -> iced::widget::Text<'a> {
-    cel(fmt::estoque(v)).style(if v < 0.0 { text::danger } else { sem_cor })
-}
 
 /// Célula de quem não tem nada na coluna.
 fn sem_valor<'a>() -> Element<'a, Message> {
@@ -6172,9 +6365,43 @@ fn celula_locais<'a>(
     col.push(row![cel("Total:").font(fontes::negrito(Tipo::CelulaTabela)), mostrar(total).font(fontes::negrito(Tipo::CelulaTabela))].spacing(4)).into()
 }
 
+/// Venda aberta por PV ("PV 744: 5.000"), com o total no fim. Com os locais juntados e o
+/// item tendo cópias, cada local vem com a soma dele e os PVs dele embaixo. `pvs` dá os
+/// (PV, quantidade) de um código e `soma` o total desse código.
+fn celula_pvs<'a>(
+    locais: Option<&'a Locais>,
+    codigo: i64,
+    pvs: impl Fn(i64) -> Vec<(i64, f64)>,
+    soma: impl Fn(i64) -> f64,
+    total: f64,
+    casas: Casas,
+) -> Element<'a, Message> {
+    let negrito = fontes::negrito(Tipo::CelulaTabela);
+    let linhas_pv = |col: Column<'a, Message>, c: i64| {
+        pvs(c).into_iter().fold(col, |col, (pv, q)| {
+            col.push(row![cel(format!("PV {pv}:")).style(text::secondary), casas.qtd(q)].spacing(4))
+        })
+    };
+    let mut col = column![].align_x(Right);
+    match locais.and_then(|l| l.outros.get(&codigo)) {
+        None => col = linhas_pv(col, codigo),
+        Some(outros) => {
+            let nomes = std::iter::once((locais::PRODUCAO.to_string(), codigo)).chain(outros.iter().map(|l| {
+                let nome = if l.codigo_proprio.is_empty() { l.nome.clone() } else { format!("{} ({})", l.nome, l.codigo_proprio) };
+                (nome, l.codigo)
+            }));
+            for (nome, c) in nomes {
+                col = col.push(row![cel(format!("{nome}:")).font(negrito), casas.qtd(soma(c)).font(negrito)].spacing(4));
+                col = linhas_pv(col, c);
+            }
+        }
+    }
+    col.push(row![cel("Total:").font(negrito), casas.qtd(total).font(negrito)].spacing(4)).into()
+}
+
 /// Estoque Agregado aberto: uma linha por produto que leva o item ("2100088: 2.043 × 2 =
 /// 4.086") e o total no fim.
-fn celula_agregado<'a>(parcelas: &[agregado::Parcela]) -> Element<'a, Message> {
+fn celula_agregado<'a>(parcelas: &[agregado::Parcela], casas: Casas, casas_de: impl Fn(i64) -> Casas) -> Element<'a, Message> {
     if parcelas.is_empty() {
         return sem_valor();
     }
@@ -6183,15 +6410,15 @@ fn celula_agregado<'a>(parcelas: &[agregado::Parcela]) -> Element<'a, Message> {
         col = col.push(
             row![
                 cel(format!("{}:", x.de)).style(text::secondary),
-                cel(format!("{} × {} =", fmt::qtd(x.estoque), fmt::qtd(x.por_unidade))).style(text::secondary),
-                celula_qtd(x.total()),
+                cel(format!("{} × {} =", casas_de(x.de).texto_estoque(x.estoque), fmt::qtd(x.por_unidade))).style(text::secondary),
+                casas.qtd(x.total()),
             ]
             .spacing(4),
         );
     }
     let total: f64 = parcelas.iter().map(agregado::Parcela::total).sum();
     let negrito = fontes::negrito(Tipo::CelulaTabela);
-    col.push(row![cel("Total:").font(negrito), celula_qtd(total).font(negrito)].spacing(4)).into()
+    col.push(row![cel("Total:").font(negrito), casas.qtd(total).font(negrito)].spacing(4)).into()
 }
 
 /// Locais juntados na aba Necessidades, com a parte de cada um (pelo código dele).
@@ -6228,10 +6455,11 @@ fn coluna_necessidade<'a>(
     type N<'x> = &'x Necessidade;
     // Com os locais juntados, as colunas abertas por local precisam de mais espaço.
     let peso = if locais.is_some() { 3 } else { 2 };
+    let k = move |n: &Necessidade| Casas::da(cfg, &n.unidade);
     match c {
         ColunaNec::Personalizada(_) => {
             let def = cfg.personalizada(c);
-            col_num_cor(cor, cabecalho, 2, move |n: N<'a>| celula_formula(def, |x| valor_necessidade(x, n)))
+            col_num_cor(cor, cabecalho, 2, move |n: N<'a>| celula_formula(def, k(n), |x| valor_necessidade(x, n)))
         }
         ColunaNec::Material => col_cor(cor, cabecalho, 6, move |n: N<'a>| {
             button(text(n.descricao.as_str()).fonte(Tipo::Botoes, 13))
@@ -6244,25 +6472,25 @@ fn coluna_necessidade<'a>(
         ColunaNec::Categoria => col_cor(cor, cabecalho, 2, |n: N<'a>| cel(n.categoria.as_str())),
         ColunaNec::Unidade => col_cor(cor, cabecalho, 1, |n: N<'a>| cel(n.unidade.as_str())),
         ColunaNec::Necessidade | ColunaNec::EstoqueFisicoReal => {
-            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, celula_qtd))
+            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, move |v| k(n).qtd(v)))
         }
         // Com os locais juntados, `n.estoque` já é o total de todos os locais.
-        ColunaNec::Estoque => col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, celula_estoque)),
+        ColunaNec::Estoque => col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, move |v| k(n).estoque(v))),
         ColunaNec::ConsumoParcial | ColunaNec::VendaPeriodo | ColunaNec::NecessidadeSimulacao => {
             col_num_cor(cor, cabecalho, peso, move |n: N<'a>| match valor_necessidade(c, n) {
-                Some(v) if v != 0.0 => celula_nec_locais(c, locais, n, celula_qtd),
+                Some(v) if v != 0.0 => celula_nec_locais(c, locais, n, move |v| k(n).qtd(v)),
                 _ => sem_valor(),
             })
         }
-        ColunaNec::EstoqueMinimo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::qtd(n.estoque_minimo))),
+        ColunaNec::EstoqueMinimo => col_num_cor(cor, cabecalho, 2, move |n: N<'a>| cel(k(n).texto(n.estoque_minimo))),
         ColunaNec::Saldo | ColunaNec::SaldoAposSimulacao | ColunaNec::SaldoAposOpsESimulacao => {
-            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, celula_saldo))
+            col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, move |v| k(n).saldo(v)))
         }
-        ColunaNec::Falta => col_num_cor(cor, cabecalho, 2, |n: N<'a>| {
+        ColunaNec::Falta => col_num_cor(cor, cabecalho, 2, move |n: N<'a>| {
             let e: EstiloTexto = if n.falta() > 0.0 { text::danger } else { text::secondary };
-            cel(if n.falta() > 0.0 { fmt::qtd(n.falta()) } else { "—".into() }).style(e).font(fontes::negrito(Tipo::CelulaTabela))
+            cel(if n.falta() > 0.0 { k(n).texto(n.falta()) } else { "—".into() }).style(e).font(fontes::negrito(Tipo::CelulaTabela))
         }),
-        ColunaNec::ComprarComMinimo => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::qtd(n.comprar_com_minimo()))),
+        ColunaNec::ComprarComMinimo => col_num_cor(cor, cabecalho, 2, move |n: N<'a>| cel(k(n).texto(n.comprar_com_minimo()))),
         ColunaNec::CustoUnit => col_num_cor(cor, cabecalho, 2, |n: N<'a>| cel(fmt::moeda(n.custo_unit))),
         ColunaNec::CustoNecessidade => {
             col_num_cor(cor, cabecalho, peso, move |n: N<'a>| celula_nec_locais(c, locais, n, |v| cel(fmt::moeda(v))))
@@ -6378,8 +6606,14 @@ fn chave_necessidade(c: ColunaNec, n: &Necessidade, cfg: &ConfigColunas<ColunaNe
 
 /// Célula de uma coluna personalizada: o resultado da fórmula, ou "—" se não der para calcular
 /// (divisão por zero, por exemplo). Negativo fica em vermelho.
-fn celula_formula<'a, C: Coluna>(def: Option<&ColunaPersonalizada<C>>, valor: impl Fn(C) -> Option<f64>) -> iced::widget::Text<'a> {
+/// No formato Quantidade, segue as casas da Un. da linha.
+fn celula_formula<'a, C: Coluna>(
+    def: Option<&ColunaPersonalizada<C>>,
+    casas: Casas,
+    valor: impl Fn(C) -> Option<f64>,
+) -> iced::widget::Text<'a> {
     match def.and_then(|d| Some((d.formato, formula::avaliar(&d.formula, valor)?))) {
+        Some((Formato::Quantidade, v)) => casas.qtd(v),
         Some((f, v)) => cel(f.formatar(v)).style(if v < 0.0 { text::danger } else { sem_cor }),
         None => cel("—").style(text::secondary),
     }

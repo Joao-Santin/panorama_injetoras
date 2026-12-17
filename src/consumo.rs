@@ -225,6 +225,56 @@ pub fn consumo_em_aberto(
     consumo_das_vendas(diretas, composicoes, &copia_de(locais))
 }
 
+/// A Venda Composição aberta por PV: quanto cada pedido em orçamento põe em cada código.
+#[derive(Debug, Clone, Default)]
+pub struct PorPv {
+    /// Por código, cada cópia separada do item de produção (como `ConsumoPeriodo::separado`).
+    separado: HashMap<i64, Vec<(i64, f64)>>,
+    /// Com os locais juntados, pelo código de onde veio (como `ConsumoPeriodo::partes`).
+    partes: HashMap<i64, Vec<(i64, f64)>>,
+}
+
+impl PorPv {
+    /// (PV, quantidade) do código, em ordem de PV, sem os locais juntados.
+    pub fn de(&self, codigo: i64) -> &[(i64, f64)] {
+        self.separado.get(&codigo).map_or(&[], Vec::as_slice)
+    }
+
+    /// (PV, quantidade) da parte deste código com os locais juntados.
+    pub fn parte(&self, codigo: i64) -> &[(i64, f64)] {
+        self.partes.get(&codigo).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// A conta da `consumo_em_aberto` feita pedido a pedido. Ex.: 3100104 com 30.000 vem
+/// de cada PV que vendeu algo que o leva (direto ou pela composição).
+pub fn consumo_em_aberto_por_pv(
+    vendas: &HashMap<i64, Vec<ItemVenda>>,
+    composicoes: Option<&HashMap<i64, Vec<ItemComposicao>>>,
+    locais: &Locais,
+) -> PorPv {
+    let mut por_pv: BTreeMap<i64, HashMap<i64, f64>> = BTreeMap::new();
+    for (cod, itens) in vendas {
+        for i in itens.iter().filter(|i| i.quant != 0.0) {
+            *por_pv.entry(i.pv).or_default().entry(*cod).or_insert(0.0) += i.quant;
+        }
+    }
+    let copia_de = copia_de(locais);
+    let mut r = PorPv::default();
+    let guardar = |destino: &mut HashMap<i64, Vec<(i64, f64)>>, pv: i64, mapa: HashMap<i64, f64>| {
+        for (cod, q) in mapa.into_iter().filter(|(_, q)| q.abs() > 1e-9) {
+            destino.entry(cod).or_default().push((pv, q));
+        }
+    };
+    // Em ordem de PV: cada lista já sai ordenada.
+    for (pv, diretas) in por_pv {
+        let c = consumo_das_vendas(diretas, composicoes, &copia_de);
+        guardar(&mut r.separado, pv, c.separado);
+        guardar(&mut r.partes, pv, c.partes);
+    }
+    r
+}
+
 /// Cópia em outro local → item de produção.
 fn copia_de(locais: &Locais) -> HashMap<i64, i64> {
     locais.outros.iter().flat_map(|(alvo, v)| v.iter().map(move |x| (x.codigo, *alvo))).collect()
@@ -477,6 +527,12 @@ mod testes {
         assert_eq!(c.de(BOMBA, false), 6000.0);
         assert_eq!(c.de(BICO, false), 6000.0);
         assert!((c.de(FILTRO, false) - 51.726).abs() < 1e-9);
+
+        let pvs = consumo_em_aberto_por_pv(&vendas, Some(&comp), &Locais::default());
+        assert_eq!(pvs.de(BICO), [(1, 4000.0), (2, 2000.0)]);
+        assert_eq!(pvs.de(BOMBA), [(1, 4000.0), (2, 2000.0)]);
+        let soma: f64 = pvs.de(FILTRO).iter().map(|(_, q)| q).sum();
+        assert!((soma - 51.726).abs() < 1e-9);
     }
 
     #[test]

@@ -365,6 +365,22 @@ fn descrever<C: Coluna>(nome: &str, antes: &serde_json::Value, depois: &serde_js
     if !mudou_cor.is_empty() {
         partes.push(format!("mudou as cores de {}", nomes(mudou_cor)));
     }
+    let mut unidades: Vec<&str> = a.casas.iter().chain(&d.casas).map(|(u, _)| u.as_str()).collect();
+    unidades.sort_unstable();
+    unidades.dedup();
+    let casas = |n: Option<u8>| match n {
+        None => "automático".to_string(),
+        Some(1) => "1 casa".to_string(),
+        Some(n) => format!("{n} casas"),
+    };
+    let mudou_casas: Vec<String> = unidades
+        .into_iter()
+        .filter(|u| a.casas_de(u) != d.casas_de(u))
+        .map(|u| format!("{u} → {}", casas(d.casas_de(u))))
+        .collect();
+    if !mudou_casas.is_empty() {
+        partes.push(format!("mudou as casas decimais de {}", mudou_casas.join(", ")));
+    }
     if partes.is_empty() {
         partes.push("sem mudança visível".to_string());
     }
@@ -461,12 +477,25 @@ pub struct ConfigColunas<C> {
     /// está em `colunas`, onde cada usuário decide a posição e se aparece.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub personalizadas: Vec<ColunaPersonalizada<C>>,
+    /// Casas decimais dos números de cada linha pela Un. dela (ex.: ("UN", 0), ("KG", 3)).
+    /// Só as unidades configuradas; as outras ficam como sempre (inteiro se redondo, senão 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub casas: Vec<(String, u8)>,
 }
 
 impl<C: Coluna> Default for ConfigColunas<C> {
     fn default() -> Self {
-        Self { colunas: C::PADRAO.to_vec(), cores: Vec::new(), personalizadas: Vec::new() }
+        Self { colunas: C::PADRAO.to_vec(), cores: Vec::new(), personalizadas: Vec::new(), casas: Vec::new() }
     }
+}
+
+/// Maior número de casas decimais que se pode escolher para uma Un.
+pub const MAX_CASAS: u8 = 6;
+
+/// Un. como chave da configuração de casas: sem espaços nas pontas e em maiúsculas
+/// ("kg " e "KG" são a mesma).
+pub fn chave_unidade(unidade: &str) -> String {
+    unidade.trim().to_uppercase()
 }
 
 impl<C: Coluna> ConfigColunas<C> {
@@ -487,7 +516,8 @@ impl<C: Coluna> ConfigColunas<C> {
             }
             serde_json::from_value::<Self>(v)
         };
-        let cfg = ler(&["cores", "personalizadas"])
+        let cfg = ler(&["cores", "personalizadas", "casas"])
+            .or_else(|_| ler(&["cores", "personalizadas"]))
             .or_else(|_| ler(&["personalizadas"]))
             .or_else(|_| ler(&[]))
             .unwrap_or_default();
@@ -635,14 +665,31 @@ impl<C: Coluna> ConfigColunas<C> {
             }
             // Volta a ordem e a visibilidade; as cores ficam (cada uma tem o seu "Padrão").
             // As personalizadas também ficam, ocultas.
+            // As casas por Un. também ficam: têm a subtela delas.
             AcaoColuna::Padrao => {
                 *self = Self {
                     cores: std::mem::take(&mut self.cores),
                     personalizadas: std::mem::take(&mut self.personalizadas),
+                    casas: std::mem::take(&mut self.casas),
                     ..Self::default()
                 }
                 .normalizada()
             }
+        }
+    }
+
+    /// Casas decimais escolhidas para a Un.; `None` = como sempre.
+    pub fn casas_de(&self, unidade: &str) -> Option<u8> {
+        let chave = chave_unidade(unidade);
+        self.casas.iter().find(|(u, _)| *u == chave).map(|(_, n)| *n)
+    }
+
+    pub fn definir_casas(&mut self, unidade: &str, casas: Option<u8>) {
+        let chave = chave_unidade(unidade);
+        self.casas.retain(|(u, _)| *u != chave);
+        if let Some(n) = casas {
+            self.casas.push((chave, n.min(MAX_CASAS)));
+            self.casas.sort();
         }
     }
 
@@ -700,7 +747,10 @@ mod testes {
 
     #[test]
     fn colunas_novas_entram_no_fim_com_a_visibilidade_padrao() {
-        let salvo = ConfigColunas { colunas: vec![(ColunaNec::Tags, true), (ColunaNec::Material, true), (ColunaNec::Saldo, false)], cores: Vec::new(), personalizadas: Vec::new() };
+        let salvo = ConfigColunas {
+            colunas: vec![(ColunaNec::Tags, true), (ColunaNec::Material, true), (ColunaNec::Saldo, false)],
+            ..ConfigColunas::default()
+        };
         let c = salvo.normalizada();
 
         // A escolha salva é mantida.
@@ -876,5 +926,28 @@ mod testes {
         assert!(!ColunaProd::numericas().contains(&ColunaProd::Descricao));
         assert!(ColunaNec::numericas().contains(&ColunaNec::Saldo));
         assert!(!ColunaNec::numericas().iter().any(|c| c.id_personalizada().is_some()));
+    }
+
+    #[test]
+    fn casas_por_unidade_gravam_voltam_e_aparecem_no_historico() {
+        let antes = ConfigColunas::<ColunaProd>::default();
+        let mut c = antes.clone();
+        c.definir_casas("un", Some(0));
+        c.definir_casas(" KG ", Some(3));
+        assert_eq!((c.casas_de("UN"), c.casas_de("kg"), c.casas_de("PC")), (Some(0), Some(3), None));
+        c.definir_casas("KG", Some(99));
+        assert_eq!(c.casas_de("KG"), Some(MAX_CASAS));
+
+        let salvo = serde_json::to_value(&c).unwrap();
+        assert_eq!(ConfigColunas::<ColunaProd>::do_servidor(salvo.clone()).casas, c.casas);
+        // "Restaurar padrão" não apaga as casas.
+        let mut p = c.clone();
+        p.aplicar(AcaoColuna::Padrao);
+        assert_eq!(p.casas, c.casas);
+
+        c.definir_casas("KG", None);
+        assert_eq!(c.casas_de("KG"), None);
+        let v = |c: &ConfigColunas<ColunaProd>| serde_json::to_value(c).unwrap();
+        assert_eq!(descrever_mudanca("produtos", &v(&antes), &v(&c)), "Colunas de Produtos: mudou as casas decimais de UN → 0 casas");
     }
 }
